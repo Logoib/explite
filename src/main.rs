@@ -1,0 +1,4688 @@
+#![windows_subsystem = "windows"]
+//! explite: light multi-pane file explorer. Each tab hosts the Windows shell view
+//! (IExplorerBrowser), so overlays, context menus, WSL and UNC paths come from the shell.
+//! The title bar, toolbar and tab strips are drawn here so they follow the color theme.
+
+mod anim;
+mod comp;
+mod everything;
+mod i18n;
+mod layout;
+mod session;
+mod theme;
+
+use i18n::T;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+};
+use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Ole::{IOleWindow, OleInitialize};
+use windows::Win32::System::Threading::{
+    GetStartupInfoW, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTF_USESHOWWINDOW, STARTUPINFOW,
+    TerminateProcess, WaitForSingleObject,
+};
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+use layout::{Hit, Layout};
+use session::{PaneS, Session, TabS};
+
+const MAX_PANES: usize = 4;
+const THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+const WM_APP_NAV: u32 = WM_APP + 1;
+const WM_APP_TREE: u32 = WM_APP + 2;
+const EVERYTHING_REPLY: u32 = 0x4558;
+const EVERYTHING_REPLY_NET: u32 = 0x4559;
+const TIMER_QUERY: usize = 1;
+const TIMER_SELECT: usize = 2;
+const TIMER_DRIVES: usize = 3;
+/// polls whether the network drive index is being built
+const TIMER_INDEX: usize = 4;
+/// turns the indexing spinner
+const TIMER_SPIN: usize = 5;
+/// drives pane and panel transitions and leaving-pane ghosts
+const TIMER_ANIM: usize = 6;
+/// frames of the layout buttons' sliding highlight
+const TIMER_PILL: usize = 7;
+const ID_OPEN: u16 = 203;
+
+// Segoe Fluent Icons / Segoe MDL2 Assets code points.
+const G_BACK: char = '\u{E72B}';
+const G_FORWARD: char = '\u{E72A}';
+const G_UP: char = '\u{E74A}';
+const G_NEW_FOLDER: char = '\u{E8F4}';
+const G_VIEW: char = '\u{E8A9}';
+const G_REFRESH: char = '\u{E72C}';
+const G_SEARCH: char = '\u{E721}';
+const G_SETTINGS: char = '\u{E713}';
+const G_MIN: char = '\u{E921}';
+const G_MAX: char = '\u{E922}';
+const G_RESTORE: char = '\u{E923}';
+const G_CLOSE: char = '\u{E8BB}';
+const G_ADD: char = '\u{E710}';
+const G_CHECK: char = '\u{E73E}';
+const G_HELP: char = '\u{E897}';
+const G_SYNC: char = '\u{E895}';
+
+// ---------- small Win32 helpers ----------
+
+fn inst() -> HINSTANCE {
+    unsafe { GetModuleHandleW(None).map(Into::into).unwrap_or_default() }
+}
+
+fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {
+    unsafe { SendMessageW(h, msg, Some(WPARAM(w)), Some(LPARAM(l))).0 }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn get_text(h: HWND) -> String {
+    let mut buf = vec![0u16; unsafe { GetWindowTextLengthW(h) } as usize + 1];
+    let n = unsafe { GetWindowTextW(h, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+fn set_text(h: HWND, s: &str) {
+    unsafe {
+        let _ = SetWindowTextW(h, &HSTRING::from(s));
+    }
+}
+
+fn child(class: PCWSTR, text: &str, style: WINDOW_STYLE, parent: HWND, id: u16) -> HWND {
+    unsafe {
+        let h = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class,
+            &HSTRING::from(text),
+            WS_CHILD | WS_VISIBLE | style,
+            0,
+            0,
+            10,
+            10,
+            Some(parent),
+            Some(HMENU(id as usize as _)),
+            Some(inst()),
+            None,
+        )
+        .unwrap_or_default();
+        send(h, WM_SETFONT, FONT.get().0 as usize, 1);
+        h
+    }
+}
+
+fn host_window(class: PCWSTR, parent: HWND) -> Result<HWND> {
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class,
+            None,
+            WS_CHILD | WS_CLIPCHILDREN,
+            0,
+            0,
+            100,
+            100,
+            Some(parent),
+            None,
+            Some(inst()),
+            None,
+        )
+    }
+}
+
+fn place(h: HWND, x: i32, y: i32, w: i32, hgt: i32) {
+    unsafe {
+        let _ = MoveWindow(h, x, y, w.max(0), hgt.max(0), true);
+    }
+}
+
+fn show(h: HWND, on: bool) {
+    if FROZEN.with_borrow(|f| f.contains(&(h.0 as isize))) {
+        if on {
+            return; // it becomes visible again when it thaws
+        }
+        thaw(h, false);
+    }
+    unsafe {
+        let _ = ShowWindow(h, if on { SW_SHOW } else { SW_HIDE });
+    }
+}
+
+fn invalidate(h: HWND) {
+    unsafe {
+        let _ = InvalidateRect(Some(h), None, false);
+    }
+}
+
+fn lparam_xy(lp: LPARAM) -> (i32, i32) {
+    ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32)
+}
+
+fn contains(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn screen_pt(h: HWND, x: i32, y: i32) -> POINT {
+    let mut pt = POINT { x, y };
+    unsafe {
+        let _ = ClientToScreen(h, &mut pt);
+    }
+    pt
+}
+
+/// Asks for WM_MOUSELEAVE so hover highlights clear when the mouse leaves.
+fn track_leave(h: HWND) {
+    let mut t = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: h,
+        dwHoverTime: 0,
+    };
+    unsafe {
+        let _ = TrackMouseEvent(&mut t);
+    }
+}
+
+thread_local! {
+    static DPI: Cell<i32> = const { Cell::new(96) };
+    static FONT: Cell<HFONT> = Cell::new(HFONT::default());
+    static ICON: Cell<HFONT> = Cell::new(HFONT::default());
+    static ICON_SM: Cell<HFONT> = Cell::new(HFONT::default());
+    /// pane address-row buttons
+    static ICON_MD: Cell<HFONT> = Cell::new(HFONT::default());
+    /// Everything also indexes connected network and cloud drives.
+    static EV_NET: Cell<bool> = const { Cell::new(true) };
+    /// the user's "Animations" setting
+    static MOTION: Cell<bool> = const { Cell::new(true) };
+    static SET: RefCell<SetUi> = RefCell::new(SetUi::default());
+    static INTRO_UI: RefCell<IntroUi> = RefCell::new(IntroUi::default());
+    /// the first-run tour was finished or skipped
+    static INTRO_SEEN: Cell<bool> = const { Cell::new(false) };
+    /// tour page title
+    static TITLE: Cell<HFONT> = Cell::new(HFONT::default());
+    static THEME: Cell<usize> = const { Cell::new(0) };
+    static LANG: Cell<i18n::Lang> = const { Cell::new(i18n::Lang::Ko) };
+    /// (input background, sidebar background) brushes for WM_CTLCOLOR*.
+    static BRUSHES: Cell<(HBRUSH, HBRUSH)> = Cell::new((HBRUSH::default(), HBRUSH::default()));
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static TREE_SEL: RefCell<Option<IShellItem>> = const { RefCell::new(None) };
+    static RESULTS: RefCell<Vec<everything::Item>> = const { RefCell::new(Vec::new()) };
+    /// Latest results from this PC's Everything and from the network instance.
+    static PARTS: RefCell<[Vec<everything::Item>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
+    /// When the network instance was last started.
+    static NET_SINCE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static FILTER: RefCell<Filter> = RefCell::new(Filter::default());
+    static CHIP_HOVER: Cell<Option<Chip>> = const { Cell::new(None) };
+    /// developer filter popup, its hovered cell, and when it last closed
+    static POP: Cell<HWND> = Cell::new(HWND::default());
+    static POP_HOVER: Cell<Option<usize>> = const { Cell::new(None) };
+    static POP_CLOSED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    /// Current folder of each tab, keyed by tab id; written by navigation events.
+    static NAVS: RefCell<HashMap<usize, Nav>> = RefCell::new(HashMap::new());
+    static NEXT_TAB: Cell<usize> = const { Cell::new(1) };
+    /// shell view hosts whose drawing is held while they navigate
+    static FROZEN: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Screen text in the chosen language.
+fn tr(t: T) -> &'static str {
+    i18n::get(LANG.get(), t)
+}
+
+fn s(px: i32) -> i32 {
+    px * DPI.get() / 96
+}
+
+fn title_h() -> i32 {
+    s(40)
+}
+fn tab_h() -> i32 {
+    s(34)
+}
+fn addr_h() -> i32 {
+    s(32)
+}
+fn gap() -> i32 {
+    s(6)
+}
+
+fn make_font(height: i32, face: PCWSTR) -> HFONT {
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            face,
+        )
+    }
+}
+
+/// (Re)creates the fonts for the current DPI. Segoe Fluent Icons ships with Windows 11,
+/// Segoe MDL2 Assets with Windows 10; both use the same code points.
+fn make_fonts() {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let fluent = std::path::Path::new(&windir).join("Fonts").join("SegoeIcons.ttf").exists();
+    let face = if fluent { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
+    // Segoe UI has no CJK letters; Windows' fallback for Japanese and Chinese spaces them oddly
+    let (ui, title) = match LANG.get() {
+        i18n::Lang::Ja => (w!("Yu Gothic UI"), w!("Yu Gothic UI Semibold")),
+        i18n::Lang::ZhHans => (w!("Microsoft YaHei UI"), w!("Microsoft YaHei UI")),
+        i18n::Lang::ZhHant => (w!("Microsoft JhengHei UI"), w!("Microsoft JhengHei UI")),
+        _ => (w!("Segoe UI"), w!("Segoe UI Semibold")),
+    };
+    for (cell, f) in [
+        (&FONT, make_font(-(9 * DPI.get() / 72), ui)),
+        (&ICON, make_font(-s(16), face)),
+        (&ICON_SM, make_font(-s(10), face)),
+        (&ICON_MD, make_font(-s(12), face)),
+        (&TITLE, make_font(-s(17), title)),
+    ] {
+        let old = cell.with(|c| c.replace(f));
+        if !old.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(old.into());
+            }
+        }
+    }
+}
+
+/// Makes the fonts again (DPI or language changed) and hands them to the child controls.
+fn refresh_fonts() {
+    make_fonts();
+    let font = FONT.get().0 as usize;
+    if let Some(hs) = app(|a| {
+        let mut hs: Vec<HWND> = a.panes.iter().map(|p| p.addr).collect();
+        hs.extend([a.search.query, a.search.ext, a.search.status, a.search.list, a.search.open]);
+        hs
+    }) {
+        for h in hs {
+            send(h, WM_SETFONT, font, 1);
+        }
+    }
+}
+
+/// Mutable access to the app state. Returns None while it is already borrowed
+/// (a re-entrant window message), so callers must do Win32 calls outside the closure.
+fn app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+// ---------- theme ----------
+
+fn theme() -> theme::Theme {
+    theme::THEMES[THEME.get()]
+}
+
+fn cr(rgb: u32) -> COLORREF {
+    COLORREF(theme::bgr(rgb))
+}
+
+fn make_brushes() {
+    let t = theme();
+    let new = unsafe { (CreateSolidBrush(cr(t.input)), CreateSolidBrush(cr(t.side))) };
+    let (a, b) = BRUSHES.replace(new);
+    for old in [a, b] {
+        if !old.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(old.into());
+            }
+        }
+    }
+}
+
+/// Dark popup menus (including the shell context menu) and dark scrollbars.
+fn set_app_dark(dark: bool) {
+    unsafe {
+        let Ok(ux) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        // Undocumented but stable since Windows 10 1903: #135 SetPreferredAppMode, #136 FlushMenuThemes.
+        if let Some(f) = GetProcAddress(ux, PCSTR(135 as *const u8)) {
+            let f: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+            f(if dark { 2 } else { 3 });
+        }
+        if let Some(f) = GetProcAddress(ux, PCSTR(136 as *const u8)) {
+            let f: extern "system" fn() = std::mem::transmute(f);
+            f();
+        }
+    }
+}
+
+fn control_theme() -> PCWSTR {
+    if theme().dark { w!("DarkMode_Explorer") } else { w!("Explorer") }
+}
+
+/// Colors one shell view. Each navigation creates a new view, so this runs per view.
+fn style_view(v: &IShellView) {
+    let t = theme();
+    unsafe {
+        if let Ok(vp) = v.cast::<IVisualProperties>() {
+            let _ = vp.SetColor(VPCF_BACKGROUND, cr(t.bg));
+            let _ = vp.SetColor(VPCF_TEXT, cr(t.fg));
+            let _ = vp.SetColor(VPCF_SUBTEXT, cr(t.dim()));
+            let _ = vp.SetColor(VPCF_SORTCOLUMN, cr(t.bg));
+            let _ = vp.SetTheme(if t.dark { w!("DarkMode_ItemsView") } else { w!("ItemsView") }, PCWSTR::null());
+        }
+        // header and scrollbars of the classic list view
+        let Ok(dv) = v.GetWindow() else { return };
+        if let Ok(lv) = FindWindowExW(Some(dv), None, w!("SysListView32"), None) {
+            let _ = SetWindowTheme(lv, if t.dark { w!("DarkMode_Explorer") } else { w!("Explorer") }, None);
+            let hdr = HWND(send(lv, LVM_GETHEADER, 0, 0) as _);
+            let _ = SetWindowTheme(hdr, if t.dark { w!("DarkMode_ItemsView") } else { w!("ItemsView") }, None);
+            let _ = SetWindowSubclass(lv, Some(header_text), 1, 0);
+        }
+    }
+}
+
+/// The dark header theme keeps dark text, so header items are drawn with the theme's text color.
+unsafe extern "system" fn header_text(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    unsafe {
+        if msg == WM_NOTIFY && theme().dark {
+            let nm = &*(lp.0 as *const NMHDR);
+            if nm.code == NM_CUSTOMDRAW && nm.hwndFrom.0 as isize == send(h, LVM_GETHEADER, 0, 0) {
+                let cd = &*(lp.0 as *const NMCUSTOMDRAW);
+                if cd.dwDrawStage == CDDS_PREPAINT {
+                    return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+                }
+                if cd.dwDrawStage == CDDS_ITEMPREPAINT {
+                    SetTextColor(cd.hdc, cr(theme().fg));
+                    return LRESULT(CDRF_DODEFAULT as isize);
+                }
+            }
+        }
+        DefSubclassProc(h, msg, wp, lp)
+    }
+}
+
+/// Dark or light window frame to match the theme.
+fn dwm_theme(h: HWND) {
+    let t = theme();
+    unsafe {
+        let dark = BOOL::from(t.dark);
+        let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
+        let border = cr(t.border());
+        let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &border as *const _ as _, 4);
+    }
+}
+
+/// Taskbar / Alt-Tab icon drawn in the current theme's colours.
+fn set_logo(h: HWND) {
+    unsafe {
+        for (which, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+            let n = GetSystemMetricsForDpi(metric, DPI.get() as u32).max(16) as usize;
+            let px = theme().logo(n);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: n as i32,
+                    biHeight: -(n as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let Ok(color) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else { continue };
+            std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
+            let mask = CreateBitmap(n as i32, n as i32, 1, 1, None);
+            let info = ICONINFO { fIcon: TRUE, hbmMask: mask, hbmColor: color, ..Default::default() };
+            if let Ok(icon) = CreateIconIndirect(&info) {
+                let old = send(h, WM_SETICON, which as usize, icon.0 as isize);
+                if old != 0 {
+                    let _ = DestroyIcon(HICON(old as _));
+                }
+            }
+            let _ = DeleteObject(color.into());
+            let _ = DeleteObject(mask.into());
+        }
+    }
+}
+
+fn apply_theme(i: usize) {
+    THEME.set(i.min(theme::THEMES.len() - 1));
+    let t = theme();
+    make_brushes();
+    set_app_dark(t.dark);
+    let Some((main, tv, list, tip, ebs)) = app(|a| {
+        let ebs: Vec<IExplorerBrowser> = a.panes.iter().flat_map(|p| p.tabs.iter().map(|t| t.eb.clone())).collect();
+        (a.main, a.tree_tv, a.search.list, a.tip, ebs)
+    }) else {
+        return;
+    };
+    dwm_theme(main);
+    set_logo(main);
+    for w in [SET.with_borrow(|s| s.hwnd), INTRO_UI.with_borrow(|i| i.hwnd)] {
+        if !w.is_invalid() {
+            dwm_theme(w);
+            invalidate(w);
+        }
+    }
+    unsafe {
+        let _ = SetWindowTheme(tv, control_theme(), None);
+        send(tv, TVM_SETBKCOLOR, 0, cr(t.side).0 as isize);
+        send(tv, TVM_SETTEXTCOLOR, 0, cr(t.fg).0 as isize);
+        let _ = SetWindowTheme(list, control_theme(), None);
+        send(list, LVM_SETBKCOLOR, 0, cr(t.side).0 as isize);
+        send(list, LVM_SETTEXTBKCOLOR, 0, cr(t.side).0 as isize);
+        send(list, LVM_SETTEXTCOLOR, 0, cr(t.fg).0 as isize);
+        let _ = SetWindowTheme(tip, control_theme(), None);
+        for eb in ebs {
+            if let Ok(v) = eb.GetCurrentView::<IShellView>() {
+                style_view(&v);
+            }
+        }
+        let _ = RedrawWindow(Some(main), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+    }
+}
+
+// ---------- drawing ----------
+
+fn fill(dc: HDC, r: RECT, rgb: u32) {
+    unsafe {
+        SetDCBrushColor(dc, cr(rgb));
+        FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
+    }
+}
+
+fn frame(dc: HDC, r: RECT, rgb: u32, t: i32) {
+    for e in [
+        RECT { bottom: r.top + t, ..r },
+        RECT { top: r.bottom - t, ..r },
+        RECT { right: r.left + t, ..r },
+        RECT { left: r.right - t, ..r },
+    ] {
+        fill(dc, e, rgb);
+    }
+}
+
+fn round(dc: HDC, r: RECT, rgb: u32) {
+    unsafe {
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SelectObject(dc, GetStockObject(DC_PEN));
+        SetDCBrushColor(dc, cr(rgb));
+        SetDCPenColor(dc, cr(rgb));
+        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, s(8), s(8));
+    }
+}
+
+fn text(dc: HDC, r: RECT, s: &str, rgb: u32, font: HFONT, flags: DRAW_TEXT_FORMAT) {
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    let mut r = r;
+    unsafe {
+        SelectObject(dc, font.into());
+        SetTextColor(dc, cr(rgb));
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(dc, &mut w, &mut r, flags | DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER);
+    }
+}
+
+fn glyph(dc: HDC, r: RECT, ch: char, rgb: u32, font: HFONT) {
+    text(dc, r, &ch.to_string(), rgb, font, DT_CENTER);
+}
+
+/// The sync glyph turned by `step` x 30 degrees about the centre of `r`.
+fn spinner(dc: HDC, r: RECT, step: u32, rgb: u32, font: HFONT) {
+    let (cx, cy) = ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0);
+    let (sn, cs) = ((step % 12) as f32 * std::f32::consts::PI / 6.0).sin_cos();
+    let x = XFORM { eM11: cs, eM12: sn, eM21: -sn, eM22: cs, eDx: cx - cx * cs + cy * sn, eDy: cy - cx * sn - cy * cs };
+    unsafe {
+        let old = SetGraphicsMode(dc, GM_ADVANCED);
+        let _ = SetWorldTransform(dc, &x);
+        glyph(dc, r, G_SYNC, rgb, font);
+        let _ = ModifyWorldTransform(dc, None, MWT_IDENTITY);
+        SetGraphicsMode(dc, GRAPHICS_MODE(old));
+    }
+}
+
+fn text_width(dc: HDC, s: &str) -> i32 {
+    let w: Vec<u16> = s.encode_utf16().collect();
+    let mut sz = SIZE::default();
+    unsafe {
+        SelectObject(dc, FONT.get().into());
+        let _ = GetTextExtentPoint32W(dc, &w, &mut sz);
+    }
+    sz.cx
+}
+
+/// Folder tree picture: a trunk line with three branches, each ending in a rounded node.
+fn tree_icon(dc: HDC, r: RECT, rgb: u32, on: bool) {
+    let (w, h, t) = (s(20), s(20), s(1).max(1));
+    let (x, y) = ((r.left + r.right - w) / 2, (r.top + r.bottom - h) / 2);
+    let tx = x + s(2);
+    let mids = [y + s(3), y + s(10), y + s(17)];
+    fill(dc, RECT { left: tx, top: y, right: tx + t, bottom: mids[2] + t }, rgb);
+    for m in mids {
+        fill(dc, RECT { left: tx, top: m, right: x + s(9), bottom: m + t }, rgb);
+    }
+    unsafe {
+        // fill() above uses the DC brush, so its colour is set only now
+        SelectObject(dc, GetStockObject(DC_PEN));
+        SelectObject(dc, GetStockObject(if on { DC_BRUSH } else { NULL_BRUSH }));
+        SetDCPenColor(dc, cr(rgb));
+        SetDCBrushColor(dc, cr(theme::mix(theme().title, rgb, 0.25)));
+        for m in mids {
+            let _ = RoundRect(dc, x + s(9), m - s(2), x + w, m + s(2) + t, s(4), s(4));
+        }
+    }
+}
+
+/// Layout picture: a small window outline split into n panes.
+fn split_icon(dc: HDC, r: RECT, n: usize, rgb: u32, on: bool) {
+    let (w, h, t) = (s(20), s(15), s(1).max(1));
+    let (x, y) = ((r.left + r.right - w) / 2, (r.top + r.bottom - h) / 2);
+    let o = RECT { left: x, top: y, right: x + w, bottom: y + h };
+    if on {
+        fill(dc, o, theme::mix(theme().title, rgb, 0.25));
+    }
+    frame(dc, o, rgb, t);
+    let cols = if n == 4 { 2 } else { n as i32 };
+    for k in 1..cols {
+        let cx = x + w * k / cols;
+        fill(dc, RECT { left: cx, top: y, right: cx + t, bottom: y + h }, rgb);
+    }
+    if n == 4 {
+        let cy = y + h / 2;
+        fill(dc, RECT { left: x, top: cy, right: x + w, bottom: cy + t }, rgb);
+    }
+}
+
+/// Paints into an off-screen bitmap first so redraws do not flicker.
+fn buffered(hwnd: HWND, f: impl FnOnce(HDC, RECT)) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut ps);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let mem = CreateCompatibleDC(Some(dc));
+        let bmp = CreateCompatibleBitmap(dc, rc.right.max(1), rc.bottom.max(1));
+        let old = SelectObject(mem, bmp.into());
+        f(mem, rc);
+        let _ = BitBlt(dc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+// ---------- shell helpers ----------
+
+fn names_of(pidl: *const ITEMIDLIST) -> (String, String) {
+    let name = |kind| unsafe {
+        SHGetNameFromIDList(pidl, kind)
+            .map(|p| {
+                let s = p.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(p.0 as _));
+                s
+            })
+            .unwrap_or_default()
+    };
+    (name(SIGDN_DESKTOPABSOLUTEPARSING), name(SIGDN_NORMALDISPLAY))
+}
+
+fn parse(path: &str) -> Result<*mut ITEMIDLIST> {
+    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    unsafe { SHParseDisplayName(&HSTRING::from(path), None, &mut pidl, 0, None)? };
+    Ok(pidl)
+}
+
+fn browse(eb: &IExplorerBrowser, path: &str) -> Result<()> {
+    let pidl = parse(path)?;
+    unsafe {
+        let r = eb.BrowseToIDList(pidl, SBSP_ABSOLUTE);
+        CoTaskMemFree(Some(pidl as _));
+        r
+    }
+}
+
+fn select_item(eb: &IExplorerBrowser, full: &str) -> Result<()> {
+    let pidl = parse(full)?;
+    unsafe {
+        let r = eb.GetCurrentView::<IShellView>().and_then(|v| {
+            v.SelectItem(
+                ILFindLastID(pidl),
+                (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as _,
+            )
+        });
+        CoTaskMemFree(Some(pidl as _));
+        r
+    }
+}
+
+fn focus_view(eb: &IExplorerBrowser) {
+    unsafe {
+        if let Ok(v) = eb.GetCurrentView::<IShellView>() {
+            if let Ok(h) = v.GetWindow() {
+                let _ = SetFocus(Some(h));
+            }
+        }
+    }
+}
+
+/// A navigation tears down the shell view and builds a new one, which shows white before it is
+/// coloured. The host keeps the old picture on screen until the new view is ready.
+fn freeze(h: HWND) {
+    let visible = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32 & WS_VISIBLE.0 != 0;
+    if !visible || FROZEN.with_borrow(|f| f.contains(&(h.0 as isize))) {
+        return;
+    }
+    FROZEN.with_borrow_mut(|f| f.push(h.0 as isize));
+    send(h, WM_SETREDRAW, 0, 0);
+    unsafe {
+        // in case the navigation never reports back
+        SetTimer(Some(h), 1, 2000, None);
+    }
+}
+
+fn thaw(h: HWND, redraw: bool) {
+    let was = FROZEN.with_borrow_mut(|f| f.iter().position(|&x| x == h.0 as isize).map(|i| f.swap_remove(i)));
+    if was.is_none() {
+        return;
+    }
+    send(h, WM_SETREDRAW, 1, 0);
+    unsafe {
+        let _ = KillTimer(Some(h), 1);
+        if redraw {
+            let _ = RedrawWindow(Some(h), None, None, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct Nav {
+    path: String,
+    display: String,
+}
+
+// COM sinks must be Send + Sync, so they hold plain numbers; the shell calls them on the UI thread.
+#[implement(IExplorerBrowserEvents)]
+struct NavEvents {
+    id: usize,
+    notify: isize,
+    view: isize,
+}
+
+impl IExplorerBrowserEvents_Impl for NavEvents_Impl {
+    fn OnNavigationPending(&self, _: *const ITEMIDLIST) -> Result<()> {
+        freeze(HWND(self.view as _));
+        Ok(())
+    }
+    fn OnViewCreated(&self, view: Ref<IShellView>) -> Result<()> {
+        if let Ok(v) = view.ok() {
+            style_view(v);
+        }
+        Ok(())
+    }
+    fn OnNavigationComplete(&self, pidl: *const ITEMIDLIST) -> Result<()> {
+        thaw(HWND(self.view as _), true);
+        let (path, display) = names_of(pidl);
+        NAVS.with(|m| {
+            if let Ok(mut m) = m.try_borrow_mut() {
+                m.insert(self.id, Nav { path, display });
+            }
+        });
+        unsafe {
+            let _ = PostMessageW(Some(HWND(self.notify as _)), WM_APP_NAV, WPARAM(0), LPARAM(0));
+        }
+        Ok(())
+    }
+    fn OnNavigationFailed(&self, _: *const ITEMIDLIST) -> Result<()> {
+        thaw(HWND(self.view as _), true);
+        Ok(())
+    }
+}
+
+#[implement(INameSpaceTreeControlEvents)]
+struct TreeEvents {
+    notify: isize,
+}
+
+impl INameSpaceTreeControlEvents_Impl for TreeEvents_Impl {
+    // S_FALSE = "not handled": let the tree do its default click/keyboard handling.
+    fn OnItemClick(&self, _: Ref<IShellItem>, _: u32, _: u32) -> Result<()> {
+        Err(S_FALSE.into())
+    }
+    fn OnPropertyItemCommit(&self, _: Ref<IShellItem>) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn OnItemStateChanging(&self, _: Ref<IShellItem>, _: u32, _: u32) -> Result<()> {
+        Ok(())
+    }
+    fn OnItemStateChanged(&self, _: Ref<IShellItem>, _: u32, _: u32) -> Result<()> {
+        Ok(())
+    }
+    fn OnSelectionChanged(&self, sel: Ref<IShellItemArray>) -> Result<()> {
+        if let Ok(item) = sel.ok().and_then(|a| unsafe { a.GetItemAt(0) }) {
+            TREE_SEL.with_borrow_mut(|t| *t = Some(item));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(self.notify as _)), WM_APP_TREE, WPARAM(0), LPARAM(0));
+            }
+        }
+        Ok(())
+    }
+    fn OnKeyboardInput(&self, _: u32, _: WPARAM, _: LPARAM) -> Result<()> {
+        Err(S_FALSE.into())
+    }
+    fn OnBeforeExpand(&self, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn OnAfterExpand(&self, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn OnBeginLabelEdit(&self, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn OnEndLabelEdit(&self, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn OnGetToolTip(&self, _: Ref<IShellItem>, _: PWSTR, _: i32) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn OnBeforeItemDelete(&self, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn OnItemAdded(&self, _: Ref<IShellItem>, _: BOOL) -> Result<()> {
+        Ok(())
+    }
+    fn OnItemDeleted(&self, _: Ref<IShellItem>, _: BOOL) -> Result<()> {
+        Ok(())
+    }
+    fn OnBeforeContextMenu(&self, _: Ref<IShellItem>, _: *const GUID, _: *mut *mut core::ffi::c_void) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn OnAfterContextMenu(
+        &self,
+        _: Ref<IShellItem>,
+        _: Ref<IContextMenu>,
+        _: *const GUID,
+        _: *mut *mut core::ffi::c_void,
+    ) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn OnBeforeStateImageChange(&self, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn OnGetDefaultIconIndex(&self, _: Ref<IShellItem>, _: *mut i32, _: *mut i32) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+// ---------- state ----------
+
+/// Title bar and sidebar buttons, all drawn by the main window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cmd {
+    Back,
+    Forward,
+    Up,
+    NewFolder,
+    View,
+    Refresh,
+    Split(usize),
+    Search,
+    Settings,
+    Min,
+    Max,
+    Close,
+    Tree,
+    Help,
+}
+
+/// Tooltip ids are indexes into this list.
+const ALL_CMDS: [Cmd; 17] = [
+    Cmd::Back,
+    Cmd::Forward,
+    Cmd::Up,
+    Cmd::NewFolder,
+    Cmd::View,
+    Cmd::Refresh,
+    Cmd::Split(1),
+    Cmd::Split(2),
+    Cmd::Split(3),
+    Cmd::Split(4),
+    Cmd::Search,
+    Cmd::Settings,
+    Cmd::Min,
+    Cmd::Max,
+    Cmd::Close,
+    Cmd::Tree,
+    Cmd::Help,
+];
+
+impl Cmd {
+    fn tip(self) -> String {
+        let t = match self {
+            Cmd::Back => T::TipBack,
+            Cmd::Forward => T::TipForward,
+            Cmd::Up => T::TipUp,
+            Cmd::NewFolder => T::TipNewFolder,
+            Cmd::View => T::TipView,
+            Cmd::Refresh => T::TipRefresh,
+            Cmd::Split(n) => return tr(T::TipSplit).replace("{n}", &n.to_string()),
+            Cmd::Search => T::TipSearch,
+            Cmd::Settings => T::TipSettings,
+            Cmd::Min => T::TipMin,
+            Cmd::Max => T::TipMax,
+            Cmd::Close => T::TipClose,
+            Cmd::Tree => T::TipTree,
+            Cmd::Help => T::TipHelp,
+        };
+        tr(t).into()
+    }
+    fn caption(self) -> bool {
+        matches!(self, Cmd::Min | Cmd::Max | Cmd::Close)
+    }
+}
+
+/// Buttons beside each pane's address box: navigation on the left, file actions on the right.
+const PANE_LEFT: [Cmd; 3] = [Cmd::Back, Cmd::Forward, Cmd::Up];
+const PANE_RIGHT: [Cmd; 3] = [Cmd::NewFolder, Cmd::View, Cmd::Refresh];
+
+fn pane_glyph(c: Cmd) -> char {
+    match c {
+        Cmd::Back => G_BACK,
+        Cmd::Forward => G_FORWARD,
+        Cmd::Up => G_UP,
+        Cmd::NewFolder => G_NEW_FOLDER,
+        Cmd::View => G_VIEW,
+        _ => G_REFRESH,
+    }
+}
+
+/// Address row of a pane `w` wide: its buttons and the address box between them.
+fn addr_row(w: i32) -> (Vec<(Cmd, RECT)>, RECT) {
+    let (th, ah, bw, bh) = (tab_h(), addr_h(), s(26), s(24));
+    let y = th + (ah - bh) / 2;
+    let at = |x: i32| RECT { left: x, top: y, right: x + bw, bottom: y + bh };
+    let mut v: Vec<(Cmd, RECT)> = PANE_LEFT.iter().enumerate().map(|(i, c)| (*c, at(s(4) + i as i32 * bw))).collect();
+    v.extend(PANE_RIGHT.iter().enumerate().map(|(i, c)| (*c, at(w - s(4) - (3 - i as i32) * bw))));
+    let bx = RECT { left: s(10) + 3 * bw, top: th + s(4), right: w - s(10) - 3 * bw, bottom: th + ah - s(4) };
+    (v, bx)
+}
+
+struct Tab {
+    view: HWND,
+    eb: IExplorerBrowser,
+    cookie: u32,
+    id: usize,
+    name: Option<String>,
+}
+
+impl Tab {
+    fn label(&self) -> String {
+        if let Some(n) = &self.name {
+            return n.clone();
+        }
+        let n = self.nav();
+        if n.display.is_empty() { n.path } else { n.display }
+    }
+    fn nav(&self) -> Nav {
+        NAVS.with_borrow(|m| m.get(&self.id).cloned().unwrap_or_default())
+    }
+    fn path(&self) -> String {
+        self.nav().path
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TabHit {
+    Tab(usize),
+    Plus,
+    Strip,
+    Btn(Cmd, RECT),
+}
+
+struct Pane {
+    host: HWND,
+    addr: HWND,
+    tabs: Vec<Tab>,
+    cur: usize,
+    /// Tab and "+" rectangles from the last paint, for mouse hit tests.
+    tab_rects: Vec<RECT>,
+    plus: RECT,
+    hover: Option<TabHit>,
+}
+
+struct Search {
+    host: HWND,
+    query: HWND,
+    /// "add extension" box with suggestions
+    ext: HWND,
+    _complete: Option<IAutoComplete2>,
+    status: HWND,
+    list: HWND,
+    open: HWND,
+}
+
+#[derive(Clone, Copy)]
+enum Drag {
+    Pane(Hit),
+    Tree,
+    Search,
+}
+
+struct App {
+    main: HWND,
+    tip: HWND,
+    tree_host: HWND,
+    tree: INameSpaceTreeControl,
+    tree_hwnd: HWND,
+    tree_tv: HWND,
+    tree_cookie: u32,
+    search: Search,
+    panes: Vec<Pane>,
+    layout: Layout,
+    active: usize,
+    show_tree: bool,
+    tree_w: i32,
+    show_search: bool,
+    search_w: i32,
+    /// where the tree and search panels sit while shown
+    tree_rc: RECT,
+    search_rc: RECT,
+    /// the layout buttons' highlight: where it started sliding from, and when
+    pill: (i32, std::time::Instant),
+    drag: Option<Drag>,
+    rects: Vec<RECT>,
+    area: RECT,
+    strip: RECT,
+    bar: Vec<(Cmd, RECT)>,
+    hover: Option<Cmd>,
+    pressed: Option<Cmd>,
+    rename: Option<(usize, usize, HWND)>,
+    /// a tab held down with the mouse: (pane, its place, x where it was pressed, being dragged yet)
+    tab_drag: Option<(usize, usize, i32, bool)>,
+    /// (pane, folder being opened, file to select, attempts so far)
+    pending_select: Option<(usize, String, String, u32)>,
+    /// The bundled Everything was started by us; polls while it comes up.
+    ev_started: bool,
+    ev_wait: u32,
+    /// A query to the network instance is still unanswered.
+    net_pending: bool,
+    /// The network instance is still building its index; `spin` is the spinner frame.
+    indexing: bool,
+    spin: u32,
+}
+
+/// Where the panes and panels are, to animate between.
+struct Scene {
+    panes: Vec<RECT>,
+    tree: Option<RECT>,
+    search: Option<RECT>,
+}
+
+fn scene(a: &App) -> Scene {
+    Scene { panes: a.rects.clone(), tree: a.show_tree.then_some(a.tree_rc), search: a.show_search.then_some(a.search_rc) }
+}
+
+fn lerp_rect(a: RECT, b: RECT, e: f32) -> RECT {
+    use anim::lerp;
+    RECT { left: lerp(a.left, b.left, e), top: lerp(a.top, b.top, e), right: lerp(a.right, b.right, e), bottom: lerp(a.bottom, b.bottom, e) }
+}
+
+fn grow(r: RECT, d: i32) -> RECT {
+    RECT { left: r.left - d, top: r.top - d, right: r.right + d, bottom: r.bottom + d }
+}
+
+fn shift(r: RECT, dx: i32) -> RECT {
+    RECT { left: r.left + dx, right: r.right + dx, ..r }
+}
+
+/// `r` shrunk around its centre to `k` of its size.
+fn shrunk(r: RECT, k: f32) -> RECT {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let (dw, dh) = (((1.0 - k) * w as f32 / 2.0) as i32, ((1.0 - k) * h as f32 / 2.0) as i32);
+    RECT { left: r.left + dw, top: r.top + dh, right: r.right - dw, bottom: r.bottom - dh }
+}
+
+/// A `w` wide rectangle shaped like `like`, centred on `at`.
+fn sized_on(at: RECT, like: RECT, w: i32) -> RECT {
+    let h = w * (like.bottom - like.top) / (like.right - like.left).max(1);
+    let (cx, cy) = ((at.left + at.right) / 2, (at.top + at.bottom) / 2);
+    RECT { left: cx - w / 2, top: cy - h / 2, right: cx - w / 2 + w, bottom: cy - h / 2 + h }
+}
+
+/// The "Animations" setting and Windows' "Show animations"; either off means every change is instant.
+fn motion_allowed() -> bool {
+    if !MOTION.get() {
+        return false;
+    }
+    let mut on = BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    on.as_bool()
+}
+
+/// The part of the main window that transitions cover: everything under the title bar.
+fn stage_rect(main: HWND) -> RECT {
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(main, &mut rc);
+    }
+    RECT { top: title_h(), ..rc }
+}
+
+/// Applies a layout or panel change and moves everything to its new place smoothly.
+///
+/// The real windows jump to their new places once, under a picture of how things looked; the
+/// compositor then plays pictures of the old and new state into each other. Moving the shell
+/// views themselves every frame makes them redraw and stutter.
+fn animate(change: impl FnOnce(&mut App)) {
+    let Some((main, before, n0)) = app(|a| (a.main, scene(a), a.layout.n)) else { return };
+    let stage = stage_rect(main);
+    comp::clear(main);
+    let old = if motion_allowed() { comp::shot(main, stage) } else { None };
+    let covered = old
+        .as_ref()
+        .and_then(|o| o.pic(stage))
+        .is_some_and(|(pic, at)| comp::show(main, &[comp::Layer::still(pic, at)]));
+    if covered {
+        comp::sync();
+    }
+    app(|a| {
+        change(a);
+        if a.layout.n != n0 {
+            let x = a.bar.iter().find(|b| b.0 == Cmd::Split(n0)).map_or(0, |b| b.1.left);
+            a.pill = (x, std::time::Instant::now());
+        }
+    });
+    relayout();
+    unsafe {
+        // also wipes leftovers of earlier positions
+        let _ = RedrawWindow(Some(main), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        SetTimer(Some(main), TIMER_PILL, 10, None);
+    }
+    let (Some(old), true) = (old, covered) else { return };
+    let Some((after, button)) = app(|a| (scene(a), a.bar.iter().find(|b| b.0 == Cmd::Split(a.layout.n)).map(|b| b.1))) else {
+        return;
+    };
+    let layers = comp::shot(main, stage).and_then(|new| transition(&old, &new, &before, &after, stage, button?));
+    if layers.as_ref().is_some_and(|l| comp::show(main, l)) {
+        unsafe {
+            SetTimer(Some(main), TIMER_ANIM, anim::MS as u32 + 40, None);
+        }
+    } else {
+        comp::clear(main);
+    }
+}
+
+/// Where the layout buttons' highlight is drawn now, and whether it is still moving.
+fn pill_x(a: &App) -> (i32, bool) {
+    let to = a.bar.iter().find(|b| b.0 == Cmd::Split(a.layout.n)).map_or(0, |b| b.1.left);
+    let (from, t0) = a.pill;
+    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+    if from == 0 || ms >= anim::MS || !motion_allowed() {
+        return (to, false);
+    }
+    (anim::lerp(from, to, anim::ease(ms)), true)
+}
+
+fn pill_tick(main: HWND) {
+    let Some((moving, area)) = app(|a| {
+        let splits: Vec<RECT> = a.bar.iter().filter(|b| matches!(b.0, Cmd::Split(_))).map(|b| b.1).collect();
+        let area = RECT { left: splits.first()?.left, right: splits.last()?.right, ..splits[0] };
+        Some((pill_x(a).1, area))
+    })
+    .flatten() else {
+        return;
+    };
+    unsafe {
+        let _ = InvalidateRect(Some(main), Some(&area), false);
+        let _ = UpdateWindow(main);
+        if moving {
+            // one step per screen refresh, so the slide is even
+            let _ = DwmFlush();
+        } else {
+            let _ = KillTimer(Some(main), TIMER_PILL);
+        }
+    }
+}
+
+/// The layers of one transition, back to front.
+fn transition(old: &comp::Shot, new: &comp::Shot, a: &Scene, b: &Scene, stage: RECT, button: RECT) -> Option<Vec<comp::Layer>> {
+    use comp::Layer;
+    let mut v = vec![Layer { scale: true, ..Layer::still(comp::solid(theme().side)?, stage) }];
+    let mut top = Vec::new();
+    for i in 0..a.panes.len().max(b.panes.len()) {
+        // one pixel more for the frame around each pane
+        let (r0, r1) = (a.panes.get(i).map(|r| grow(*r, 1)), b.panes.get(i).map(|r| grow(*r, 1)));
+        match (r0, r1) {
+            (Some(r0), Some(r1)) => {
+                // the old picture underneath, the new one fading in over it, both cut to the moving frame
+                let (p0, c0) = old.pic(r0)?;
+                let (p1, c1) = new.pic(r1)?;
+                if r0 != r1 {
+                    v.push(Layer { from: c0, to: c1, ..Layer::still(p0, c0) });
+                }
+                v.push(Layer { from: c0, to: c1, fade: (if r0 == r1 { 1.0 } else { 0.0 }, 1.0), ..Layer::still(p1, c1) });
+            }
+            (Some(r0), None) => {
+                // a pane leaving shrinks into the layout button that was pressed
+                let (p, c) = old.pic(r0)?;
+                top.push(Layer { pic: p, from: c, to: sized_on(button, c, button.right - button.left), fade: (1.0, 0.0), scale: true });
+            }
+            (None, Some(r1)) => {
+                let (p, c) = new.pic(r1)?;
+                v.push(Layer { pic: p, from: shrunk(c, 0.85), to: c, fade: (0.0, 1.0), scale: true });
+            }
+            (None, None) => {}
+        }
+    }
+    // the panels slide in from and out to their window edge as one piece
+    for (r0, r1, left) in [(a.tree, b.tree, true), (a.search, b.search, false)] {
+        let away = |r: RECT| if left { shift(r, stage.left - r.right) } else { shift(r, stage.right - r.left) };
+        match (r0, r1) {
+            (_, Some(r1)) => {
+                let (p, c) = new.pic(r1)?;
+                let from = if r0.is_some() { c } else { away(c) };
+                v.push(Layer { from, ..Layer::still(p, c) });
+            }
+            (Some(r0), None) => {
+                let (p, c) = old.pic(r0)?;
+                v.push(Layer { to: away(c), ..Layer::still(p, c) });
+            }
+            (None, None) => {}
+        }
+    }
+    v.extend(top);
+    Some(v)
+}
+
+fn create_tab(host: HWND, path: &str, notify: HWND) -> Result<Tab> {
+    unsafe {
+        let view = host_window(w!("ExpliteView"), host)?;
+        let eb: IExplorerBrowser = CoCreateInstance(&ExplorerBrowser, None, CLSCTX_INPROC_SERVER)?;
+        // The classic list view takes custom colors (dark themes); the default DirectUI view does not.
+        if let Ok(o) = eb.cast::<IFolderViewOptions>() {
+            let _ = o.SetFolderViewOptions(FVO_VISTALAYOUT, FVO_VISTALAYOUT);
+        }
+        let fs = FOLDERSETTINGS { ViewMode: FVM_DETAILS.0 as u32, fFlags: 0 };
+        eb.Initialize(view, &RECT { left: 0, top: 0, right: 100, bottom: 100 }, Some(&fs))?;
+        eb.SetOptions(EBO_NOBORDER)?;
+        let id = NEXT_TAB.get();
+        NEXT_TAB.set(id + 1);
+        NAVS.with_borrow_mut(|m| m.insert(id, Nav { path: path.into(), display: String::new() }));
+        let ev: IExplorerBrowserEvents = NavEvents { id, notify: notify.0 as isize, view: view.0 as isize }.into();
+        let cookie = eb.Advise(&ev)?;
+        if browse(&eb, path).is_err() {
+            let _ = browse(&eb, "C:\\");
+        }
+        Ok(Tab { view, eb, cookie, id, name: None })
+    }
+}
+
+fn destroy_tab(t: Tab) {
+    unsafe {
+        let _ = t.eb.Unadvise(t.cookie);
+        let _ = t.eb.Destroy();
+        let _ = DestroyWindow(t.view);
+    }
+    NAVS.with_borrow_mut(|m| m.remove(&t.id));
+}
+
+fn create_pane(main: HWND, tip: HWND, paths: &[TabS], cur: usize) -> Result<Pane> {
+    let host = host_window(w!("ExplitePane"), main)?;
+    add_tips(tip, host, &[PANE_LEFT, PANE_RIGHT].concat());
+    let addr = child(w!("EDIT"), "", WINDOW_STYLE(ES_AUTOHSCROLL as u32), host, 0);
+    let mut tabs = Vec::new();
+    for t in paths {
+        let mut tab = create_tab(host, &t.path, main)?;
+        tab.name = t.name.clone();
+        tabs.push(tab);
+    }
+    let cur = cur.min(tabs.len().saturating_sub(1));
+    Ok(Pane { host, addr, tabs, cur, tab_rects: vec![], plus: RECT::default(), hover: None })
+}
+
+fn create_search(main: HWND) -> Search {
+    unsafe {
+        let host = host_window(w!("ExpliteSearch"), main).unwrap_or_default();
+        // Everything may run elevated; let its WM_COPYDATA replies through UIPI.
+        let _ = ChangeWindowMessageFilterEx(host, WM_COPYDATA, MSGFLT_ALLOW, None);
+        let query = child(w!("EDIT"), "", WINDOW_STYLE(ES_AUTOHSCROLL as u32), host, 0);
+        set_cue(query, FILTER.with_borrow(|f| f.opts.here));
+        let ext = child(w!("EDIT"), "", WINDOW_STYLE(ES_AUTOHSCROLL as u32), host, 0);
+        send(ext, EM_SETCUEBANNER, 1, wide(tr(T::CueExt)).as_ptr() as isize);
+        let _complete = autocomplete(ext);
+        let status = child(w!("STATIC"), "", WINDOW_STYLE::default(), host, 0);
+        let list = child(
+            WC_LISTVIEWW,
+            "",
+            WINDOW_STYLE(LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER | LVS_SHAREIMAGELISTS),
+            host,
+            0,
+        );
+        let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+        send(list, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as usize, ex as isize);
+        // the shell's small icon list, so folders and file types are told apart at a glance
+        let mut fi = SHFILEINFOW::default();
+        let icons = SHGetFileInfoW(w!(".txt"), FILE_ATTRIBUTE_NORMAL, Some(&mut fi), size_of::<SHFILEINFOW>() as u32, ICON_FLAGS);
+        send(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, icons as isize);
+        for (i, cx) in [160, 320].iter().enumerate() {
+            let col = LVCOLUMNW { mask: LVCF_WIDTH, cx: s(*cx), ..Default::default() };
+            send(list, LVM_INSERTCOLUMNW, i, &col as *const _ as isize);
+        }
+        let open = child(w!("BUTTON"), tr(T::OpenBtn), WINDOW_STYLE(BS_OWNERDRAW as u32), host, ID_OPEN);
+        Search { host, query, ext, _complete, status, list, open }
+    }
+}
+
+fn create_tree(main: HWND) -> Result<(HWND, INameSpaceTreeControl, HWND, HWND, u32)> {
+    unsafe {
+        let host = host_window(w!("ExpliteView"), main)?;
+        let tree: INameSpaceTreeControl = CoCreateInstance(&NamespaceTreeControl, None, CLSCTX_INPROC_SERVER)?;
+        let style = NSTCS_HASEXPANDOS.0
+            | NSTCS_ROOTHASEXPANDO.0
+            | NSTCS_FADEINOUTEXPANDOS.0
+            | NSTCS_AUTOHSCROLL.0
+            | NSTCS_SHOWSELECTIONALWAYS.0
+            | NSTCS_FULLROWSELECT.0
+            | NSTCS_ALLOWJUNCTIONS.0;
+        tree.Initialize(host, &RECT { left: 0, top: 0, right: 100, bottom: 100 }, style as _)?;
+        let ev: INameSpaceTreeControlEvents = TreeEvents { notify: main.0 as isize }.into();
+        let cookie = tree.TreeAdvise(&ev)?;
+        let desktop: IShellItem = SHGetKnownFolderItem(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)?;
+        tree.AppendRoot(&desktop, SHCONTF_FOLDERS.0 as u32, NSTCRS_EXPANDED.0 as _, None)?;
+        let hwnd = tree.cast::<IOleWindow>()?.GetWindow()?;
+        let tv = FindWindowExW(Some(hwnd), None, w!("SysTreeView32"), None).unwrap_or(hwnd);
+        Ok((host, tree, hwnd, tv, cookie))
+    }
+}
+
+fn create_tips(main: HWND) -> HWND {
+    unsafe {
+        let tip = CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            None,
+            WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            Some(main),
+            None,
+            Some(inst()),
+            None,
+        )
+        .unwrap_or_default();
+        add_tips(tip, main, &ALL_CMDS);
+        tip
+    }
+}
+
+/// One tooltip per command on window `owner`; the tool id is the command's ALL_CMDS index.
+fn add_tips(tip: HWND, owner: HWND, cmds: &[Cmd]) {
+    for c in cmds {
+        let Some(i) = ALL_CMDS.iter().position(|k| k == c) else { continue };
+        let mut t = wide(&c.tip());
+        let ti = TTTOOLINFOW {
+            cbSize: size_of::<TTTOOLINFOW>() as u32,
+            uFlags: TTF_SUBCLASS,
+            hwnd: owner,
+            uId: i,
+            lpszText: PWSTR(t.as_mut_ptr()),
+            ..Default::default()
+        };
+        send(tip, TTM_ADDTOOLW, 0, &ti as *const _ as isize);
+    }
+}
+
+/// New text for tooltips that `add_tips` registered.
+fn retip(tip: HWND, owner: HWND, cmds: &[Cmd]) {
+    for c in cmds {
+        let Some(i) = ALL_CMDS.iter().position(|k| k == c) else { continue };
+        let mut t = wide(&c.tip());
+        let ti = TTTOOLINFOW { cbSize: size_of::<TTTOOLINFOW>() as u32, hwnd: owner, uId: i, lpszText: PWSTR(t.as_mut_ptr()), ..Default::default() };
+        send(tip, TTM_UPDATETIPTEXTW, 0, &ti as *const _ as isize);
+    }
+}
+
+fn tool_rect(tip: HWND, owner: HWND, c: Cmd, r: RECT) {
+    let Some(id) = ALL_CMDS.iter().position(|k| *k == c) else { return };
+    let ti = TTTOOLINFOW { cbSize: size_of::<TTTOOLINFOW>() as u32, hwnd: owner, uId: id, rect: r, ..Default::default() };
+    send(tip, TTM_NEWTOOLRECTW, 0, &ti as *const _ as isize);
+}
+
+// ---------- layout ----------
+
+fn relayout() {
+    struct Plan {
+        main: HWND,
+        tip: HWND,
+        bar: Vec<(Cmd, RECT)>,
+        tree: (HWND, HWND, bool),
+        search: (HWND, HWND, HWND, HWND, HWND, HWND, bool),
+        indexing: bool,
+        panes: Vec<(HWND, HWND, Vec<(HWND, IExplorerBrowser)>, usize)>,
+        rects: Vec<RECT>,
+        tree_rc: RECT,
+        search_rc: RECT,
+    }
+    let Some(p) = app(|a| {
+        let mut rc = RECT::default();
+        unsafe { GetClientRect(a.main, &mut rc).ok()? };
+        let (m, g, top) = (s(4), gap(), title_h());
+        let mut left = m;
+        let mut right = rc.right - m;
+        let bottom = rc.bottom - m;
+        let tree_rc = RECT { left, top, right: left + a.tree_w, bottom };
+        a.tree_rc = tree_rc;
+        a.strip = RECT::default();
+        if a.show_tree {
+            left += a.tree_w;
+            a.strip = RECT { left, top, right: left + g, bottom };
+            left += g;
+        }
+        let search_rc = RECT { left: right - a.search_w, top, right, bottom };
+        a.search_rc = search_rc;
+        if a.show_search {
+            right -= a.search_w + g;
+        }
+        a.area = RECT { left, top, right: right.max(left), bottom };
+        let (aw, ah) = (a.area.right - a.area.left, a.area.bottom - a.area.top);
+        a.rects = a
+            .layout
+            .rects(aw, ah, g)
+            .into_iter()
+            .map(|(x, y, w, h)| RECT { left: left + x, top: top + y, right: left + x + w, bottom: top + y + h })
+            .collect();
+
+        // title bar: layouts on the left; search, settings, caption on the right
+        let (bw, bh) = (s(36), s(32));
+        let by = (top - bh) / 2;
+        let mut bar = Vec::new();
+        let mut x = s(8);
+        bar.push((Cmd::Tree, RECT { left: x, top: by, right: x + bw, bottom: by + bh }));
+        x += bw + s(12);
+        for n in 1..=4 {
+            bar.push((Cmd::Split(n), RECT { left: x, top: by, right: x + bw, bottom: by + bh }));
+            x += bw + s(2);
+        }
+        let mut rx = rc.right;
+        for c in [Cmd::Close, Cmd::Max, Cmd::Min] {
+            rx -= s(46);
+            bar.push((c, RECT { left: rx, top: 0, right: rx + s(46), bottom: top }));
+        }
+        rx -= s(6);
+        for c in [Cmd::Settings, Cmd::Search, Cmd::Help] {
+            rx -= bw;
+            bar.push((c, RECT { left: rx, top: by, right: rx + bw, bottom: by + bh }));
+            rx -= s(2);
+        }
+        a.bar = bar;
+
+        Some(Plan {
+            main: a.main,
+            tip: a.tip,
+            bar: a.bar.clone(),
+            tree: (a.tree_host, a.tree_hwnd, a.show_tree),
+            search: (a.search.host, a.search.query, a.search.ext, a.search.status, a.search.list, a.search.open, a.show_search),
+            indexing: a.indexing,
+            panes: a
+                .panes
+                .iter()
+                .map(|p| {
+                    let tabs = p.tabs.iter().map(|t| (t.view, t.eb.clone())).collect();
+                    (p.host, p.addr, tabs, p.cur)
+                })
+                .collect(),
+            rects: a.rects.clone(),
+            tree_rc,
+            search_rc,
+        })
+    })
+    .flatten() else {
+        return;
+    };
+
+    for (c, r) in &p.bar {
+        tool_rect(p.tip, p.main, *c, *r);
+    }
+
+    let (th, tw, on) = p.tree;
+    show(th, on);
+    if on {
+        let r = p.tree_rc;
+        place(th, r.left, r.top, r.right - r.left, r.bottom - r.top);
+        place(tw, 0, 0, r.right - r.left, r.bottom - r.top);
+    }
+
+    let (sh, q, ext, st, list, open, on) = p.search;
+    show(sh, on);
+    if on {
+        let r = p.search_rc;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        place(sh, r.left, r.top, w, h);
+        let opts_left = opt_rects(w)[0].left;
+        place(q, s(10), (s(32) - s(18)) / 2, opts_left - s(16), s(18));
+        let (_, add, bottom) = chip_layout(w);
+        place(ext, add.left + s(8), (add.top + add.bottom - s(18)) / 2, add.right - add.left - s(12), s(18));
+        let st_right = if p.indexing { indexing_rect(w, bottom).left - s(6) } else { w };
+        place(st, s(4), bottom + s(6), st_right - s(4), s(18));
+        let ly = bottom + s(28);
+        place(list, 0, ly, w, h - ly - s(40));
+        invalidate(sh);
+        let name_w = w * 45 / 100;
+        send(list, LVM_SETCOLUMNWIDTH, 0, name_w as isize);
+        send(list, LVM_SETCOLUMNWIDTH, 1, (w - name_w - s(22)) as isize);
+        place(open, 0, h - s(34), w, s(34));
+    }
+
+    for (i, (host, addr, tabs, cur)) in p.panes.iter().enumerate() {
+        let Some(r) = p.rects.get(i) else {
+            show(*host, false);
+            continue;
+        };
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        place(*host, r.left, r.top, w, h);
+        show(*host, true);
+        let (btns, bx) = addr_row(w);
+        for (c, r) in btns {
+            tool_rect(p.tip, *host, c, r);
+        }
+        place(*addr, bx.left + s(6), (bx.top + bx.bottom - s(18)) / 2, bx.right - bx.left - s(12), s(18));
+        let vy = tab_h() + addr_h();
+        for (k, (view, eb)) in tabs.iter().enumerate() {
+            if k == *cur {
+                place(*view, 0, vy, w, h - vy);
+                unsafe {
+                    let _ = eb.SetRect(None, RECT { left: 0, top: 0, right: w, bottom: h - vy });
+                }
+            }
+            show(*view, k == *cur);
+        }
+        invalidate(*host);
+    }
+    invalidate(p.main);
+}
+
+fn refresh_labels() {
+    let focus = unsafe { GetFocus() };
+    let items = app(|a| {
+        a.panes
+            .iter()
+            .map(|p| {
+                let n = p.tabs[p.cur].nav();
+                let addr = if n.path.starts_with("::") { n.display.clone() } else { n.path.clone() };
+                (p.host, p.addr, addr)
+            })
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    for (host, addr, text) in items {
+        if focus != addr && get_text(addr) != text {
+            set_text(addr, &text);
+        }
+        invalidate(host);
+    }
+}
+
+// ---------- painting ----------
+
+fn paint_main(dc: HDC, rc: RECT) {
+    let t = theme();
+    let Some((main, bar, hover, pressed, n, show_search, show_tree, rects, active, spin, pill)) = app(|a| {
+        let spin = a.indexing.then_some(a.spin);
+        (a.main, a.bar.clone(), a.hover, a.pressed, a.layout.n, a.show_search, a.show_tree, a.rects.clone(), a.active, spin, pill_x(a).0)
+    }) else {
+        return;
+    };
+    fill(dc, rc, t.side);
+    fill(dc, RECT { bottom: title_h(), ..rc }, t.title);
+    for (i, r) in rects.iter().enumerate() {
+        let o = RECT { left: r.left - 1, top: r.top - 1, right: r.right + 1, bottom: r.bottom + 1 };
+        frame(dc, o, if i == active { t.accent } else { t.border() }, 1);
+    }
+    let zoomed = unsafe { IsZoomed(main) }.as_bool();
+    let (icon, small) = (ICON.get(), ICON_SM.get());
+    // the chosen layout's highlight slides between the layout buttons
+    if let Some((_, r)) = bar.iter().find(|b| b.0 == Cmd::Split(n)) {
+        round(dc, RECT { left: pill, right: pill + r.right - r.left, ..*r }, theme::mix(t.title, t.accent, 0.22));
+    }
+    for (c, r) in &bar {
+        let (c, r) = (*c, *r);
+        let hot = hover == Some(c);
+        let on = match c {
+            Cmd::Search => show_search,
+            Cmd::Tree => show_tree,
+            Cmd::Split(k) => k == n,
+            _ => false,
+        };
+        let toggle = matches!(c, Cmd::Search | Cmd::Tree);
+        let bg = if c == Cmd::Close && hot {
+            Some(0xE81123)
+        } else if hot && pressed == Some(c) {
+            Some(theme::mix(t.title, t.fg, 0.24))
+        } else if hot && !(on && matches!(c, Cmd::Split(_))) {
+            Some(t.hover())
+        } else if toggle && on {
+            Some(theme::mix(t.title, t.accent, 0.22))
+        } else {
+            None
+        };
+        if let Some(bg) = bg {
+            if c.caption() { fill(dc, r, bg) } else { round(dc, r, bg) }
+        }
+        let fg = if c == Cmd::Close && hot { 0xFFFFFF } else { t.fg };
+        match c {
+            Cmd::Split(k) => {
+                if k == 1 {
+                    // divider between the tree toggle and the layout buttons
+                    let x = r.left - s(7);
+                    fill(dc, RECT { left: x, right: x + s(1).max(1), top: r.top + s(8), bottom: r.bottom - s(8) }, t.border());
+                }
+                split_icon(dc, r, k, if on { t.accent } else { fg }, on);
+            }
+            Cmd::Search => glyph(dc, r, G_SEARCH, if on { t.accent } else { fg }, icon),
+            Cmd::Settings => glyph(dc, r, G_SETTINGS, fg, icon),
+            Cmd::Min => glyph(dc, r, G_MIN, fg, small),
+            Cmd::Max => glyph(dc, r, if zoomed { G_RESTORE } else { G_MAX }, fg, small),
+            Cmd::Close => glyph(dc, r, G_CLOSE, fg, small),
+            Cmd::Tree => tree_icon(dc, r, if on { t.accent } else { fg }, on),
+            Cmd::Help => glyph(dc, r, G_HELP, fg, icon),
+            _ => {}
+        }
+        if let (Cmd::Search, Some(k)) = (c, spin) {
+            // the network drive index is being built
+            let b = RECT { left: r.right - s(14), top: r.bottom - s(14), right: r.right, bottom: r.bottom };
+            round(dc, b, t.title);
+            spinner(dc, b, k, t.accent, ICON_SM.get());
+        }
+    }
+}
+
+/// Tab strip and address box of one pane; also stores the tab rectangles for hit tests.
+fn paint_pane(dc: HDC, rc: RECT, host: HWND) {
+    let t = theme();
+    let Some(Some((p, labels, cur, active, focus_addr))) = app(|a| {
+        let p = a.panes.iter().position(|p| p.host == host)?;
+        let pane = &a.panes[p];
+        let labels: Vec<String> = pane.tabs.iter().map(Tab::label).collect();
+        Some((p, labels, pane.cur, a.active == p, pane.addr))
+    }) else {
+        return;
+    };
+    let hover = app(|a| a.panes[p].hover).flatten();
+    let (th, ah) = (tab_h(), addr_h());
+    fill(dc, RECT { bottom: th, ..rc }, t.tab);
+    fill(dc, RECT { left: 0, top: th - 1, right: rc.right, bottom: th }, t.border());
+
+    let pad = s(14);
+    let want: Vec<i32> = labels.iter().map(|l| (text_width(dc, l) + 2 * pad).clamp(s(72), s(220))).collect();
+    let plus_w = s(30);
+    let spans = layout::tabs(&want, rc.right - plus_w - s(6));
+    let rects: Vec<RECT> = spans.iter().map(|(x, w)| RECT { left: *x, top: 0, right: x + w, bottom: th }).collect();
+    for (i, r) in rects.iter().enumerate() {
+        let is_cur = i == cur;
+        if is_cur {
+            fill(dc, *r, t.bg);
+            fill(dc, RECT { bottom: r.top + s(2), ..*r }, if active { t.accent } else { t.border() });
+        } else {
+            if hover == Some(TabHit::Tab(i)) {
+                fill(dc, RECT { bottom: th - 1, ..*r }, theme::mix(t.tab, t.fg, 0.08));
+            }
+            if i + 1 != cur {
+                fill(dc, RECT { left: r.right - 1, top: r.top + s(8), right: r.right, bottom: r.bottom - s(8) }, t.border());
+            }
+        }
+        let tr = RECT { left: r.left + pad, right: r.right - pad / 2, ..*r };
+        text(dc, tr, &labels[i], if is_cur { t.fg } else { t.dim() }, FONT.get(), DT_LEFT | DT_END_ELLIPSIS);
+    }
+    let x = rects.last().map_or(0, |r| r.right) + s(3);
+    let plus = RECT { left: x, top: (th - s(26)) / 2, right: x + s(26), bottom: (th + s(26)) / 2 };
+    if hover == Some(TabHit::Plus) {
+        round(dc, plus, theme::mix(t.tab, t.fg, 0.12));
+    }
+    glyph(dc, plus, G_ADD, if hover == Some(TabHit::Plus) { t.fg } else { t.dim() }, ICON_SM.get());
+
+    fill(dc, RECT { left: 0, top: th, right: rc.right, bottom: th + ah }, t.bg);
+    let (btns, bx) = addr_row(rc.right);
+    for (c, r) in btns {
+        if matches!(hover, Some(TabHit::Btn(h, _)) if h == c) {
+            round(dc, r, theme::mix(t.bg, t.fg, 0.12));
+        }
+        glyph(dc, r, pane_glyph(c), t.fg, ICON_MD.get());
+    }
+    fill(dc, bx, t.input);
+    let focused = unsafe { GetFocus() } == focus_addr;
+    frame(dc, bx, if focused { t.accent } else { t.border() }, 1);
+
+    app(|a| {
+        a.panes[p].tab_rects = rects;
+        a.panes[p].plus = plus;
+    });
+}
+
+fn paint_search(dc: HDC, rc: RECT) {
+    let t = theme();
+    fill(dc, rc, t.side);
+    let bx = RECT { left: 0, top: 0, right: rc.right, bottom: s(32) };
+    fill(dc, bx, t.input);
+    frame(dc, bx, t.border(), 1);
+    let (chips, add, _) = chip_layout(rc.right);
+    let f = FILTER.with_borrow(|f| f.clone());
+    let hover = CHIP_HOVER.get();
+    for (c, r) in chips {
+        if let Chip::Opt(i) = c {
+            let on = f.is_on(c);
+            if on {
+                round(dc, r, theme::mix(t.input, t.accent, 0.25));
+            } else if hover == Some(c) {
+                round(dc, r, theme::mix(t.input, t.fg, 0.1));
+            } else if i == 3 {
+                // the scope switch shows a state either way, so it always looks like a button
+                pill(dc, r, t.input, t.border());
+            }
+            let fg = if on { t.accent } else if i == 3 { t.fg } else { t.dim() };
+            text(dc, r, opt_label(i), fg, FONT.get(), DT_CENTER);
+            if i == 1 {
+                // "ab" with an underline, as in VS Code's whole-word button
+                let y = r.bottom - s(6);
+                fill(dc, RECT { left: r.left + s(7), top: y, right: r.right - s(7), bottom: y + s(1).max(1) }, fg);
+            }
+            continue;
+        }
+        let on = f.is_on(c);
+        let hot = hover == Some(c) || matches!((c, hover), (Chip::Custom(i), Some(Chip::Remove(j))) if i == j);
+        let bg = if on { theme::mix(t.side, t.accent, 0.24) } else if hot { theme::mix(t.side, t.fg, 0.08) } else { t.side };
+        pill(dc, r, bg, if on { t.accent } else { t.border() });
+        let fg = if on { t.fg } else { t.dim() };
+        text(dc, RECT { left: r.left + s(10), ..r }, &f.label(c), fg, FONT.get(), DT_LEFT);
+        if let Chip::Custom(i) = c {
+            let x = RECT { left: r.right - s(20), right: r.right - s(4), ..r };
+            let hot_x = hover == Some(Chip::Remove(i));
+            glyph(dc, x, G_CLOSE, if hot_x { t.fg } else { t.dim() }, ICON_SM.get());
+        }
+    }
+    pill(dc, add, t.input, t.border());
+    if let Some(Some(k)) = app(|a| a.indexing.then_some(a.spin)) {
+        let r = indexing_rect(rc.right, add.bottom);
+        spinner(dc, RECT { right: r.left + s(18), ..r }, k, t.accent, ICON_MD.get());
+        text(dc, RECT { left: r.left + s(22), ..r }, tr(T::Indexing), t.dim(), FONT.get(), DT_LEFT | DT_END_ELLIPSIS);
+    }
+}
+
+/// Right end of the status row, where the indexing spinner and its label go.
+fn indexing_rect(w: i32, chips_bottom: i32) -> RECT {
+    RECT { left: (w - s(176)).max(s(4)), top: chips_bottom + s(6), right: w - s(4), bottom: chips_bottom + s(24) }
+}
+
+/// Rounded rectangle with its own border color.
+fn pill(dc: HDC, r: RECT, bg: u32, border: u32) {
+    unsafe {
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SelectObject(dc, GetStockObject(DC_PEN));
+        SetDCBrushColor(dc, cr(bg));
+        SetDCPenColor(dc, cr(border));
+        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, s(10), s(10));
+    }
+}
+
+// ---------- actions ----------
+
+fn active_eb() -> Option<(usize, IExplorerBrowser)> {
+    app(|a| (a.active, a.panes[a.active].tabs[a.panes[a.active].cur].eb.clone()))
+}
+
+fn set_active(i: usize) {
+    let changed = app(|a| {
+        let c = i < a.layout.n && a.active != i;
+        let old = a.panes[a.active].host;
+        if c {
+            a.active = i;
+        }
+        (c, a.main, old, a.panes.get(i).map(|p| p.host))
+    });
+    if let Some((true, main, old, Some(new))) = changed {
+        rerun_scoped();
+        invalidate(main);
+        invalidate(old);
+        invalidate(new);
+    }
+}
+
+fn pane_of(h: HWND) -> Option<usize> {
+    if h.is_invalid() {
+        return None;
+    }
+    app(|a| {
+        a.panes
+            .iter()
+            .take(a.layout.n)
+            .position(|p| p.host == h || unsafe { IsChild(p.host, h) }.as_bool())
+    })
+    .flatten()
+}
+
+fn set_layout(n: usize) {
+    animate(|a| {
+        a.layout = Layout::new(n);
+        a.active = a.active.min(n - 1);
+    });
+}
+
+fn toggle_tree() {
+    animate(|a| a.show_tree = !a.show_tree);
+}
+
+fn toggle_search(force_on: bool) {
+    let q = app(|a| (force_on || !a.show_search).then_some(a.search.query)).flatten();
+    animate(|a| a.show_search = force_on || !a.show_search);
+    if let Some(q) = q {
+        unsafe {
+            let _ = SetFocus(Some(q));
+        }
+        send(q, EM_SETSEL, 0, -1);
+    }
+}
+
+fn switch_tab(p: usize, t: usize) {
+    let r = app(|a| {
+        let pane = &mut a.panes[p];
+        if t >= pane.tabs.len() {
+            return None;
+        }
+        pane.cur = t;
+        a.active = p;
+        Some(pane.tabs[t].eb.clone())
+    })
+    .flatten();
+    if let Some(eb) = r {
+        relayout();
+        refresh_labels();
+        focus_view(&eb);
+    }
+}
+
+fn new_tab(p: usize, path: Option<String>) {
+    let Some((path, at)) = app(|a| {
+        let pane = &a.panes[p];
+        (path.unwrap_or_else(|| pane.tabs[pane.cur].path()), pane.cur + 1)
+    }) else {
+        return;
+    };
+    insert_tab(p, at, &path, None);
+}
+
+/// Opens a copy of tab `t` (folder and name) right after it.
+fn duplicate_tab(p: usize, t: usize) {
+    if let Some((path, name)) = app(|a| (a.panes[p].tabs[t].path(), a.panes[p].tabs[t].name.clone())) {
+        insert_tab(p, t + 1, &path, name);
+    }
+}
+
+fn insert_tab(p: usize, at: usize, path: &str, name: Option<String>) {
+    let Some((host, main)) = app(|a| (a.panes[p].host, a.main)) else { return };
+    let Ok(mut tab) = create_tab(host, path, main) else { return };
+    tab.name = name;
+    app(|a| a.panes[p].tabs.insert(at, tab));
+    switch_tab(p, at);
+}
+
+fn close_tab(p: usize, t: usize) {
+    let r = app(|a| {
+        let pane = &mut a.panes[p];
+        if pane.tabs.len() < 2 || t >= pane.tabs.len() {
+            return None;
+        }
+        let tab = pane.tabs.remove(t);
+        if pane.cur >= t && pane.cur > 0 {
+            pane.cur -= 1;
+        }
+        Some((tab, pane.cur))
+    })
+    .flatten();
+    if let Some((tab, cur)) = r {
+        destroy_tab(tab);
+        switch_tab(p, cur);
+    }
+}
+
+/// Moves a held tab past a neighbour once the mouse is over that neighbour's middle.
+fn drag_tab(host: HWND, x: i32) {
+    loop {
+        let moved = app(|a| {
+            let (p, i, x0, dragging) = a.tab_drag?;
+            if !dragging && (x - x0).abs() < s(6) {
+                return None;
+            }
+            let rects = &a.panes[p].tab_rects;
+            let mid = |k: usize| rects.get(k).map(|r| (r.left + r.right) / 2);
+            let j = if mid(i + 1).is_some_and(|m| x > m) {
+                i + 1
+            } else if i > 0 && mid(i - 1).is_some_and(|m| x < m) {
+                i - 1
+            } else {
+                a.tab_drag = Some((p, i, x0, true));
+                return None;
+            };
+            let pane = &mut a.panes[p];
+            pane.tabs.swap(i, j);
+            pane.cur = j;
+            a.tab_drag = Some((p, j, x0, true));
+            Some(())
+        })
+        .flatten();
+        if moved.is_none() {
+            return;
+        }
+        // repaint now so the tab rectangles are where the tabs are before looking again
+        invalidate(host);
+        unsafe {
+            let _ = UpdateWindow(host);
+        }
+    }
+}
+
+fn tab_hit(p: usize, x: i32, y: i32) -> Option<TabHit> {
+    app(|a| {
+        let pane = &a.panes[p];
+        if y >= tab_h() {
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(pane.host, &mut rc);
+            }
+            return addr_row(rc.right).0.into_iter().find(|(_, r)| contains(r, x, y)).map(|(c, r)| TabHit::Btn(c, r));
+        }
+        if contains(&pane.plus, x, y) {
+            return Some(TabHit::Plus);
+        }
+        Some(pane.tab_rects.iter().position(|r| contains(r, x, y)).map_or(TabHit::Strip, TabHit::Tab))
+    })
+    .flatten()
+}
+
+fn start_rename(p: usize, t: usize) {
+    commit_rename(true);
+    let Some((host, label, r)) =
+        app(|a| (a.panes[p].host, a.panes[p].tabs[t].label(), a.panes[p].tab_rects.get(t).copied().unwrap_or_default()))
+    else {
+        return;
+    };
+    let edit = child(w!("EDIT"), &label, WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), host, 0);
+    unsafe {
+        let h = s(24);
+        let y = (tab_h() - h) / 2;
+        let _ = SetWindowPos(edit, Some(HWND_TOP), r.left + s(4), y, (r.right - r.left - s(8)).max(s(140)), h, SWP_SHOWWINDOW);
+        let _ = SetFocus(Some(edit));
+    }
+    send(edit, EM_SETSEL, 0, -1);
+    app(|a| a.rename = Some((p, t, edit)));
+}
+
+/// Ends an in-place tab rename. An empty name goes back to the folder name.
+fn commit_rename(keep: bool) {
+    let Some((p, t, edit)) = app(|a| a.rename.take()).flatten() else { return };
+    if keep {
+        let name = session::clean_name(&get_text(edit));
+        app(|a| {
+            if let Some(tab) = a.panes[p].tabs.get_mut(t) {
+                tab.name = (!name.is_empty()).then_some(name);
+            }
+        });
+    }
+    unsafe {
+        let _ = DestroyWindow(edit);
+    }
+    refresh_labels();
+    if let Some((_, eb)) = active_eb() {
+        focus_view(&eb);
+    }
+}
+
+/// Shows a popup menu at a screen point and returns the chosen id (0 = none).
+fn popup(items: &[(usize, String, bool)], pt: POINT) -> usize {
+    let Some(main) = app(|a| a.main) else { return 0 };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return 0 };
+        for (id, text, checked) in items {
+            let flags = match (*id, *checked) {
+                (0, _) if text.is_empty() => MF_SEPARATOR,
+                (0, _) => MF_STRING | MF_GRAYED,
+                (_, true) => MF_STRING | MF_CHECKED,
+                _ => MF_STRING,
+            };
+            let _ = AppendMenuW(menu, flags, *id, &HSTRING::from(text.as_str()));
+        }
+        let c = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, main, None).0;
+        let _ = DestroyMenu(menu);
+        c as usize
+    }
+}
+
+fn item(id: usize, text: &str) -> (usize, String, bool) {
+    (id, text.into(), false)
+}
+
+fn tab_menu(p: usize, t: usize, pt: POINT) {
+    let items = [
+        item(1, tr(T::TabNew)),
+        item(5, tr(T::TabDup)),
+        item(2, tr(T::TabRename)),
+        item(3, tr(T::TabResetName)),
+        item(0, ""),
+        item(4, tr(T::TabClose)),
+    ];
+    match popup(&items, pt) {
+        1 => new_tab(p, None),
+        5 => duplicate_tab(p, t),
+        2 => start_rename(p, t),
+        3 => {
+            app(|a| a.panes[p].tabs[t].name = None);
+            refresh_labels();
+        }
+        4 => close_tab(p, t),
+        _ => {}
+    }
+}
+
+fn go_address(p: usize) {
+    let Some((addr, eb)) = app(|a| (a.panes[p].addr, a.panes[p].tabs[a.panes[p].cur].eb.clone())) else {
+        return;
+    };
+    let text = get_text(addr);
+    let target = text.trim().trim_matches('"');
+    if browse(&eb, target).is_ok() {
+        focus_view(&eb);
+    } else {
+        unsafe {
+            MessageBeep(MB_ICONWARNING).ok();
+        }
+        refresh_labels();
+    }
+}
+
+fn navigate(flag: u32) {
+    if let Some((_, eb)) = active_eb() {
+        unsafe {
+            let _ = eb.BrowseToIDList(std::ptr::null(), flag);
+        }
+    }
+}
+
+fn refresh_view() {
+    if let Some((_, eb)) = active_eb() {
+        unsafe {
+            if let Ok(v) = eb.GetCurrentView::<IShellView>() {
+                let _ = v.Refresh();
+            }
+        }
+    }
+}
+
+/// Runs the folder background's "NewFolder" verb, so the shell names it and starts the rename.
+fn new_folder() {
+    let (Some((_, eb)), Some(main)) = (active_eb(), app(|a| a.main)) else { return };
+    focus_view(&eb);
+    unsafe {
+        let Ok(view) = eb.GetCurrentView::<IShellView>() else { return };
+        let Ok(cm) = view.GetItemObject::<IContextMenu>(SVGIO_BACKGROUND) else { return };
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = cm.QueryContextMenu(menu, 0, 1, 0x7fff, CMF_NORMAL);
+        let info = CMINVOKECOMMANDINFO {
+            cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
+            hwnd: main,
+            lpVerb: s!("NewFolder"),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        if cm.InvokeCommand(&info).is_err() {
+            MessageBeep(MB_ICONWARNING).ok();
+        }
+        let _ = DestroyMenu(menu);
+    }
+}
+
+const VIEWS: [(FOLDERVIEWMODE, i32, T); 8] = [
+    (FVM_ICON, 256, T::ViewXL),
+    (FVM_ICON, 96, T::ViewL),
+    (FVM_ICON, 48, T::ViewM),
+    (FVM_SMALLICON, 16, T::ViewS),
+    (FVM_LIST, 16, T::ViewList),
+    (FVM_DETAILS, 16, T::ViewDetails),
+    (FVM_TILE, 48, T::ViewTiles),
+    (FVM_CONTENT, 32, T::ViewContent),
+];
+
+fn view_menu(pt: POINT) {
+    let Some((_, eb)) = active_eb() else { return };
+    let Ok(fv) = (unsafe { eb.GetCurrentView::<IFolderView2>() }) else { return };
+    let (mut mode, mut size) = (FOLDERVIEWMODE(0), 0);
+    unsafe {
+        let _ = fv.GetViewModeAndIconSize(&mut mode, &mut size);
+    }
+    let cur = (0..VIEWS.len()).filter(|&i| VIEWS[i].0 == mode).min_by_key(|&i| (VIEWS[i].1 - size).abs());
+    let items: Vec<_> = VIEWS.iter().enumerate().map(|(i, v)| (i + 1, tr(v.2).to_string(), Some(i) == cur)).collect();
+    let c = popup(&items, pt);
+    if c == 0 {
+        return;
+    }
+    let (m, sz, _) = VIEWS[c - 1];
+    unsafe {
+        let _ = fv.SetViewModeAndIconSize(m, sz);
+        // later navigations in this tab start in the same mode
+        let _ = eb.SetFolderSettings(&FOLDERSETTINGS { ViewMode: m.0 as u32, fFlags: 0 });
+    }
+    // the shell view can leave pieces of the old layout behind
+    if let Some(host) = app(|a| a.panes.get(a.active).map(|p| p.host)).flatten() {
+        unsafe {
+            let _ = RedrawWindow(Some(host), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+        }
+    }
+}
+
+/// Runs a toolbar command; `below` is the screen point where its menu (if any) opens.
+fn run_cmd(c: Cmd, below: POINT) {
+    let Some(main) = app(|a| a.main) else { return };
+    unsafe {
+        match c {
+            Cmd::Back => navigate(SBSP_NAVIGATEBACK),
+            Cmd::Forward => navigate(SBSP_NAVIGATEFORWARD),
+            Cmd::Up => navigate(SBSP_PARENT),
+            Cmd::NewFolder => new_folder(),
+            Cmd::View => view_menu(below),
+            Cmd::Refresh => refresh_view(),
+            Cmd::Split(n) => set_layout(n),
+            Cmd::Search => toggle_search(false),
+            Cmd::Settings => open_settings(),
+            Cmd::Min => {
+                send(main, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+            }
+            Cmd::Max => {
+                let sc = if IsZoomed(main).as_bool() { SC_RESTORE } else { SC_MAXIMIZE };
+                send(main, WM_SYSCOMMAND, sc as usize, 0);
+            }
+            Cmd::Close => {
+                let _ = PostMessageW(Some(main), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            Cmd::Tree => toggle_tree(),
+            Cmd::Help => open_intro(true),
+        }
+    }
+}
+
+// ---------- Everything ----------
+
+/// Everything 1.4 portable (voidtools, MIT licence) carried inside explite.exe, so one file is enough to share.
+const EVERYTHING_EXE: &[u8] = include_bytes!("../vendor/everything/everything.exe");
+const EVERYTHING_LICENSE: &[u8] = include_bytes!("../vendor/everything/License.txt");
+
+/// A copy in an `everything` folder next to explite.exe wins; otherwise the built-in copy is
+/// written to %LOCALAPPDATA%\explite\everything on first use, with its licence beside it.
+fn everything_exe() -> Option<PathBuf> {
+    let side = std::env::current_exe().ok()?.with_file_name("everything").join("everything.exe");
+    if side.exists() {
+        return Some(side);
+    }
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("explite").join("everything");
+    let exe = dir.join("everything.exe");
+    if std::fs::metadata(&exe).map(|m| m.len()).ok() != Some(EVERYTHING_EXE.len() as u64) {
+        std::fs::create_dir_all(&dir).ok()?;
+        // written beside it first, so a half-written exe is never started
+        let tmp = dir.join("everything.exe.tmp");
+        std::fs::write(&tmp, EVERYTHING_EXE).ok()?;
+        if std::fs::rename(&tmp, &exe).is_err() && !exe.exists() {
+            return None;
+        }
+        let _ = std::fs::write(dir.join("License.txt"), EVERYTHING_LICENSE);
+    }
+    Some(exe)
+}
+
+fn wstr(b: &[u16]) -> String {
+    String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())])
+}
+
+/// Drives Everything does not index on its own: mapped network drives and local volumes
+/// that are not NTFS/ReFS (cloud drives). Returns ("Z:", where it points).
+fn extra_drives() -> Vec<(String, String)> {
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_REMOTE: u32 = 4;
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .filter_map(|i| {
+            let d = format!("{}:", (b'A' + i) as char);
+            let root = HSTRING::from(format!("{d}\\"));
+            match unsafe { GetDriveTypeW(&root) } {
+                DRIVE_REMOTE => {
+                    let mut buf = [0u16; 520];
+                    let mut n = buf.len() as u32;
+                    let ok = unsafe { WNetGetConnectionW(&HSTRING::from(d.as_str()), Some(PWSTR(buf.as_mut_ptr())), &mut n) };
+                    Some((d, if ok == NO_ERROR { wstr(&buf) } else { tr(T::NetDrive).into() }))
+                }
+                DRIVE_FIXED => {
+                    let (mut name, mut fs) = ([0u16; 64], [0u16; 32]);
+                    unsafe { GetVolumeInformationW(&root, Some(&mut name), None, None, None, Some(&mut fs)).ok()? };
+                    let fs = wstr(&fs);
+                    (!matches!(fs.as_str(), "NTFS" | "ReFS")).then(|| (d, format!("{} ({fs})", wstr(&name))))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// A bundled Everything process. `Local` indexes this PC's NTFS/ReFS volumes, `Net` only the
+/// network and cloud drives, so a slow network scan never holds up local search.
+#[derive(Clone, Copy, PartialEq)]
+enum Ev {
+    Local,
+    Net,
+}
+
+impl Ev {
+    fn instance(self) -> &'static str {
+        if self == Ev::Local { everything::INSTANCE } else { everything::NET_INSTANCE }
+    }
+    /// Settings and index live under %LOCALAPPDATA%\explite so the program folder can stay read-only.
+    fn file(self, ext: &str) -> Option<PathBuf> {
+        let stem = if self == Ev::Local { "Everything" } else { "Everything-net" };
+        Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("explite").join(format!("{stem}.{ext}")))
+    }
+}
+
+/// Starts a bundled Everything hidden. Its folder list is written first, so it follows
+/// the drives connected right now.
+fn start_everything(ev: Ev) -> bool {
+    let (Some(exe), Some(ini), Some(db)) = (everything_exe(), ev.file("ini"), ev.file("db")) else { return false };
+    if ini.parent().is_some_and(|d| std::fs::create_dir_all(d).is_err()) {
+        return false;
+    }
+    let old = std::fs::read_to_string(&ini).unwrap_or_else(|_| "[Everything]\r\nshow_tray_icon=0\r\n".into());
+    let text = match ev {
+        Ev::Local => everything::set_folders(&old, &[]),
+        Ev::Net => everything::net_ini(&old, &net_folders()),
+    };
+    let _ = std::fs::write(&ini, text);
+    let ok = std::process::Command::new(exe)
+        .args(["-startup", "-instance", ev.instance()])
+        .arg("-config")
+        .arg(&ini)
+        .arg("-db")
+        .arg(&db)
+        .spawn()
+        .is_ok();
+    if ok && ev == Ev::Net {
+        NET_SINCE.set(Some(std::time::Instant::now()));
+    }
+    ok
+}
+
+fn stop_everything(ev: Ev) {
+    if let Some(exe) = everything_exe() {
+        let _ = std::process::Command::new(exe).args(["-instance", ev.instance(), "-exit"]).spawn();
+    }
+}
+
+/// Ends the network instance. Everything defers "-exit" while it is still scanning,
+/// so after `wait_ms` the process is ended; its unfinished index is rebuilt on the next start.
+fn end_net(wait_ms: u32) {
+    unsafe {
+        if let Ok(h) = FindWindowW(&HSTRING::from(everything::NET_CLASS), None) {
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if let Ok(proc) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) {
+                stop_everything(Ev::Net);
+                if WaitForSingleObject(proc, wait_ms) != WAIT_OBJECT_0 {
+                    let _ = TerminateProcess(proc, 1);
+                    WaitForSingleObject(proc, 2000);
+                }
+                let _ = CloseHandle(proc);
+            }
+        }
+    }
+    NET_SINCE.set(None);
+}
+
+/// Folders the network instance indexes: every extra drive, or none when the option is off.
+fn net_folders() -> Vec<String> {
+    if EV_NET.get() { extra_drives().into_iter().map(|(d, _)| format!("{d}\\")).collect() } else { vec![] }
+}
+
+/// Keeps the network instance in step with the drives connected now: starts it, restarts it
+/// with a new list, or stops it. Its ini holds the list it runs with (written back on exit).
+fn sync_net() {
+    let want = net_folders();
+    let line = |t: &str| t.lines().find(|l| l.starts_with("folders=")).unwrap_or("folders=").to_string();
+    if ev_running(everything::NET_CLASS) {
+        let cur = Ev::Net.file("ini").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        if line(&cur) == line(&everything::set_folders("", &want)) {
+            return;
+        }
+        end_net(3000);
+    } else if NET_SINCE.get().is_some_and(|t| t.elapsed().as_secs() < 30) {
+        return; // started a moment ago; its window is not up yet
+    }
+    if !want.is_empty() {
+        start_everything(Ev::Net);
+    }
+}
+
+/// Re-indexes after a drive was connected or removed; a stopped instance waits for the next search.
+fn check_drives() {
+    if ev_running(everything::NET_CLASS) {
+        sync_net();
+    }
+}
+
+fn send_query(ev: HWND, host: HWND, reply: u32, q: &str) -> bool {
+    let buf = everything::build_query(host.0 as usize as u32, reply, q, 500);
+    let cds = COPYDATASTRUCT { dwData: everything::COPYDATA_QUERY2W, cbData: buf.len() as u32, lpData: buf.as_ptr() as *mut _ };
+    // An Everything that is busy (finishing a scan before it exits) must not hang explite.
+    let mut ok = 0usize;
+    let r = unsafe {
+        SendMessageTimeoutW(
+            ev,
+            WM_COPYDATA,
+            WPARAM(host.0 as usize),
+            LPARAM(&cds as *const _ as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            1000,
+            Some(&mut ok),
+        )
+    };
+    r.0 != 0 && ok != 0
+}
+
+/// The network instance is starting, or its index is not built yet
+/// (Everything IPC 401 = "is the database loaded", 402 = "is the database busy").
+fn net_indexing() -> bool {
+    let Some(h) = find_class(everything::NET_CLASS) else {
+        return NET_SINCE.get().is_some_and(|t| t.elapsed().as_secs() < 30);
+    };
+    // A hung window (stuck in its scan) answers nothing: that counts as indexing too.
+    let ask = |w: usize| {
+        let mut r = 0usize;
+        let ok = unsafe { SendMessageTimeoutW(h, WM_USER, WPARAM(w), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, Some(&mut r)) };
+        (ok.0 != 0).then_some(r)
+    };
+    ask(401).is_none_or(|loaded| loaded == 0) || ask(402).is_some_and(|busy| busy != 0)
+}
+
+/// Updates the indexing state and runs the spinner only while it is on.
+fn check_indexing() {
+    let on = net_indexing();
+    let Some((main, changed)) = app(|a| (a.main, std::mem::replace(&mut a.indexing, on) != on)) else { return };
+    if !changed {
+        return;
+    }
+    unsafe {
+        if on {
+            SetTimer(Some(main), TIMER_SPIN, 80, None);
+        } else {
+            let _ = KillTimer(Some(main), TIMER_SPIN);
+        }
+    }
+    relayout();
+    let set = SET.with_borrow(|s| s.hwnd);
+    if !set.is_invalid() {
+        invalidate(set);
+    }
+}
+
+fn find_class(c: &str) -> Option<HWND> {
+    unsafe { FindWindowW(&HSTRING::from(c), None) }.ok().filter(|h| !h.is_invalid())
+}
+
+fn run_query() {
+    let Some((host, query, status, list)) = app(|a| (a.search.host, a.search.query, a.search.status, a.search.list))
+    else {
+        return;
+    };
+    let text = get_text(query);
+    let opts = FILTER.with_borrow(|f| f.opts);
+    let scope = if opts.here { pane_folder() } else { None };
+    let q = FILTER.with_borrow(|f| everything::compose(&text, opts, scope.as_deref(), f.folder, &f.exts()));
+    PARTS.with_borrow_mut(|p| p[1].clear());
+    if q.is_empty() {
+        send(list, LVM_DELETEALLITEMS, 0, 0);
+        PARTS.with_borrow_mut(|p| p[0].clear());
+        RESULTS.with_borrow_mut(Vec::clear);
+        set_text(status, "");
+        return;
+    }
+    sync_net();
+    let pending = find_class(everything::NET_CLASS).is_some_and(|net| send_query(net, host, EVERYTHING_REPLY_NET, &q));
+    app(|a| a.net_pending = pending);
+    let Some(ev) = everything::WINDOW_CLASSES.iter().find_map(|c| find_class(c)) else {
+        // Not running: start the bundled copy once, then poll until its window appears.
+        let (started, wait) = app(|a| (a.ev_started, a.ev_wait)).unwrap_or((false, 0));
+        let started = started || (start_everything(Ev::Local) && app(|a| a.ev_started = true).is_some());
+        if !started {
+            set_text(status, tr(T::EngineMissing));
+        } else if wait < 60 {
+            app(|a| a.ev_wait += 1);
+            set_text(status, tr(T::EngineStarting));
+            unsafe {
+                SetTimer(Some(host), TIMER_QUERY, 500, None);
+            }
+        } else {
+            set_text(status, tr(T::EngineNotStarted));
+        }
+        return;
+    };
+    app(|a| a.ev_wait = 0);
+    if !send_query(ev, host, EVERYTHING_REPLY, &q) {
+        set_text(status, tr(T::EngineNoRequest));
+    }
+}
+
+/// Stores one instance's reply (0 = this PC, 1 = network drives) and shows both together.
+fn show_results(src: usize, items: Vec<everything::Item>) {
+    let Some((list, status, pending)) = app(|a| {
+        if src == 1 {
+            a.net_pending = false;
+        }
+        // while it indexes, the spinner beside the count already says so
+        (a.search.list, a.search.status, a.net_pending && !a.indexing)
+    }) else {
+        return;
+    };
+    PARTS.with_borrow_mut(|p| p[src] = items);
+    // an installed Everything may index the same network folders: keep one row per path
+    let mut seen = std::collections::HashSet::new();
+    let items: Vec<everything::Item> =
+        PARTS.with_borrow(|p| p.concat()).into_iter().filter(|it| seen.insert(it.full().to_lowercase())).collect();
+    send(list, WM_SETREDRAW, 0, 0);
+    send(list, LVM_DELETEALLITEMS, 0, 0);
+    for (i, it) in items.iter().enumerate() {
+        let mut name = wide(&it.name);
+        let item = LVITEMW {
+            mask: LVIF_TEXT | LVIF_IMAGE,
+            iItem: i as i32,
+            pszText: PWSTR(name.as_mut_ptr()),
+            iImage: icon_index(&it.name, it.folder),
+            ..Default::default()
+        };
+        send(list, LVM_INSERTITEMW, 0, &item as *const _ as isize);
+        let mut path = wide(&it.path);
+        let sub = LVITEMW { iSubItem: 1, pszText: PWSTR(path.as_mut_ptr()), ..Default::default() };
+        send(list, LVM_SETITEMTEXTW, i, &sub as *const _ as isize);
+    }
+    send(list, WM_SETREDRAW, 1, 0);
+    let more = if pending { tr(T::NetWaiting) } else { "" };
+    let inside = if FILTER.with_borrow(|f| f.opts.here) {
+        match pane_folder() {
+            Some(p) => tr(T::InFolder).replace("{name}", p.trim_end_matches('\\').rsplit('\\').next().unwrap_or(&p)),
+            None => tr(T::AllNotFolder).into(),
+        }
+    } else {
+        String::new()
+    };
+    set_text(status, &format!("{}{inside}{more}", tr(T::Count).replace("{n}", &items.len().to_string())));
+    RESULTS.with_borrow_mut(|r| *r = items);
+}
+
+fn selected_result() -> Option<everything::Item> {
+    let list = app(|a| a.search.list)?;
+    let i = send(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+    RESULTS.with_borrow(|r| r.get(usize::try_from(i).ok()?).cloned())
+}
+
+/// Opens a search result in pane `p`: a folder opens itself, a file opens its folder with the file selected.
+fn open_result(p: usize, it: &everything::Item) {
+    let Some(eb) = app(|a| a.panes[p].tabs[a.panes[p].cur].eb.clone()) else { return };
+    let full = it.full();
+    let target = if it.folder { full.clone() } else { it.path.clone() };
+    if browse(&eb, &target).is_err() {
+        unsafe {
+            MessageBeep(MB_ICONWARNING).ok();
+        }
+        return;
+    }
+    set_active(p);
+    if !it.folder {
+        app(|a| a.pending_select = Some((p, target, full, 0)));
+    }
+    focus_view(&eb);
+}
+
+/// Selects the searched file once its folder has finished loading. The view may still be
+/// enumerating right after navigation, so it selects again on a short timer a few times.
+fn try_pending_select() {
+    let Some((main, eb, here, folder, full)) = app(|a| {
+        let (p, folder, full, _) = a.pending_select.clone()?;
+        let tab = &a.panes[p].tabs[a.panes[p].cur];
+        Some((a.main, tab.eb.clone(), tab.path(), folder, full))
+    })
+    .flatten() else {
+        return;
+    };
+    let same = |a: &str, b: &str| a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'));
+    if !same(&here, &folder) {
+        return; // still navigating; WM_APP_NAV calls again
+    }
+    let _ = select_item(&eb, &full);
+    let more = app(|a| match a.pending_select.as_mut() {
+        Some(ps) if ps.3 < 3 => {
+            ps.3 += 1;
+            true
+        }
+        _ => {
+            a.pending_select = None;
+            false
+        }
+    });
+    if more == Some(true) {
+        unsafe {
+            SetTimer(Some(main), TIMER_SELECT, 250, None);
+        }
+    }
+}
+
+fn open_menu() {
+    let Some(it) = selected_result() else {
+        if let Some(st) = app(|a| a.search.status) {
+            set_text(st, tr(T::PickFirst));
+        }
+        return;
+    };
+    let Some((open, labels)) = app(|a| {
+        let labels: Vec<String> = a
+            .panes
+            .iter()
+            .take(a.layout.n)
+            .enumerate()
+            .map(|(i, p)| tr(T::PaneN).replace("{n}", &(i + 1).to_string()).replace("{name}", &p.tabs[p.cur].label()))
+            .collect();
+        (a.search.open, labels)
+    }) else {
+        return;
+    };
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(open, &mut r);
+    }
+    let items: Vec<_> = labels.iter().enumerate().map(|(i, l)| item(i + 1, l)).collect();
+    let cmd = popup(&items, POINT { x: r.left, y: r.top - s(4) - items.len() as i32 * s(28) });
+    if cmd > 0 {
+        open_result(cmd - 1, &it);
+    }
+}
+
+fn snapshot() -> Option<Session> {
+    app(|a| {
+        let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let window = unsafe { GetWindowPlacement(a.main, &mut wp) }.ok().map(|_| {
+            let r = wp.rcNormalPosition;
+            (r.left, r.top, r.right - r.left, r.bottom - r.top, wp.showCmd == SW_SHOWMAXIMIZED.0 as u32)
+        });
+        Session {
+            window,
+            n: a.layout.n,
+            cols: a.layout.cols().to_vec(),
+            row: a.layout.row(),
+            tree: (a.show_tree, a.tree_w),
+            search: (a.show_search, a.search_w),
+            active: a.active,
+            theme: theme().name.to_string(),
+            lang: i18n::code(LANG.get()).into(),
+            net: EV_NET.get(),
+            filter: FILTER.with_borrow(|f| (f.folder, f.on.clone(), f.custom.clone())),
+            intro: INTRO_SEEN.get(),
+            motion: MOTION.get(),
+            opts: FILTER.with_borrow(|f| [f.opts.case, f.opts.word, f.opts.regex, f.opts.here]),
+            panes: a
+                .panes
+                .iter()
+                .map(|p| PaneS {
+                    cur: p.cur,
+                    tabs: p.tabs.iter().map(|t| TabS { path: t.path(), name: t.name.clone() }).collect(),
+                })
+                .collect(),
+        }
+    })
+}
+
+// ---------- search filter ----------
+
+/// Search type filter. `on` holds checked keys: Office labels, developer and added extensions.
+#[derive(Clone, Default)]
+struct Filter {
+    folder: bool,
+    on: Vec<String>,
+    custom: Vec<String>,
+    opts: everything::Opts,
+}
+
+/// Toggles at the right end of the search box: match case, whole word, regex, only under the pane's folder.
+/// The scope toggle names the scope in use: the whole PC, or this pane's folder.
+fn opt_label(i: usize) -> &'static str {
+    let here = FILTER.with_borrow(|f| f.opts.here);
+    ["Aa", "ab", ".*"].get(i).copied().unwrap_or_else(|| tr(if here { T::OptHere } else { T::OptAll }))
+}
+
+fn opt_mut(o: &mut everything::Opts, i: usize) -> &mut bool {
+    match i {
+        0 => &mut o.case,
+        1 => &mut o.word,
+        2 => &mut o.regex,
+        _ => &mut o.here,
+    }
+}
+
+/// The search box toggles, right-aligned inside the query box.
+fn opt_rects(w: i32) -> Vec<RECT> {
+    let here_w = unsafe {
+        let dc = CreateCompatibleDC(None);
+        // as wide as the longer of its two labels, so it does not jump when clicked
+        let tw = text_width(dc, tr(T::OptHere)).max(text_width(dc, tr(T::OptAll)));
+        let _ = DeleteDC(dc);
+        tw + s(16)
+    };
+    let mut right = w - s(4);
+    let mut out: Vec<RECT> = [here_w, s(26), s(26), s(26)]
+        .iter()
+        .map(|&bw| {
+            let r = RECT { left: right - bw, top: s(4), right, bottom: s(28) };
+            right -= bw + s(2);
+            r
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
+/// The active pane's folder, if it is a real one (not This PC or another virtual folder).
+fn pane_folder() -> Option<String> {
+    let path = app(|a| a.panes[a.active].tabs[a.panes[a.active].cur].path())?;
+    (!path.is_empty() && !path.starts_with("::")).then_some(path)
+}
+
+/// With "this folder" on, results follow the active pane's folder.
+fn rerun_scoped() {
+    if FILTER.with_borrow(|f| f.opts.here) && app(|a| a.show_search) == Some(true) {
+        run_query();
+    }
+}
+
+/// Switches the screen language and rewrites every text that is not painted on demand.
+fn apply_lang(l: i18n::Lang) {
+    LANG.set(l);
+    refresh_fonts();
+    let Some((main, tip, hosts, query, ext, open)) =
+        app(|a| (a.main, a.tip, a.panes.iter().map(|p| p.host).collect::<Vec<_>>(), a.search.query, a.search.ext, a.search.open))
+    else {
+        return;
+    };
+    retip(tip, main, &ALL_CMDS);
+    for h in hosts {
+        retip(tip, h, &[PANE_LEFT, PANE_RIGHT].concat());
+        invalidate(h);
+    }
+    set_cue(query, FILTER.with_borrow(|f| f.opts.here));
+    send(ext, EM_SETCUEBANNER, 1, wide(tr(T::CueExt)).as_ptr() as isize);
+    set_text(open, tr(T::OpenBtn));
+    let set = SET.with_borrow(|s| s.hwnd);
+    if !set.is_invalid() {
+        set_text(set, tr(T::SettingsTitle));
+        invalidate(set);
+    }
+    relayout();
+    place_intro();
+    run_query();
+    invalidate(main);
+}
+
+fn set_cue(query: HWND, here: bool) {
+    let cue = tr(if here { T::CueHere } else { T::CueSearch });
+    send(query, EM_SETCUEBANNER, 1, wide(cue).as_ptr() as isize);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Chip {
+    Folder,
+    Office(usize),
+    Custom(usize),
+    /// the × on an added extension
+    Remove(usize),
+    Dev,
+    /// a search box toggle: match case, whole word, regex, this folder
+    Opt(usize),
+}
+
+impl Filter {
+    fn has(&self, k: &str) -> bool {
+        self.on.iter().any(|x| x == k)
+    }
+    fn toggle(&mut self, k: &str) {
+        if self.has(k) {
+            self.on.retain(|x| x != k);
+        } else {
+            self.on.push(k.into());
+        }
+    }
+    fn dev_count(&self) -> usize {
+        everything::DEV.iter().filter(|e| self.has(e)).count()
+    }
+    fn is_on(&self, c: Chip) -> bool {
+        match c {
+            Chip::Folder => self.folder,
+            Chip::Office(i) => self.has(everything::OFFICE[i].0),
+            Chip::Custom(i) | Chip::Remove(i) => self.custom.get(i).is_some_and(|k| self.has(k)),
+            Chip::Dev => self.dev_count() > 0,
+            Chip::Opt(i) => {
+                let mut o = self.opts;
+                *opt_mut(&mut o, i)
+            }
+        }
+    }
+    fn label(&self, c: Chip) -> String {
+        match c {
+            Chip::Folder => tr(T::ChipFolder).into(),
+            Chip::Office(i) => everything::OFFICE[i].0.into(),
+            Chip::Custom(i) | Chip::Remove(i) => self.custom.get(i).cloned().unwrap_or_default(),
+            Chip::Dev => match self.dev_count() {
+                0 => tr(T::ChipDev).into(),
+                n => format!("{} {n}", tr(T::ChipDev)),
+            },
+            Chip::Opt(i) => opt_label(i).into(),
+        }
+    }
+    /// Extensions to search for; an Office label stands for its formats.
+    fn exts(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for k in &self.on {
+            match everything::OFFICE.iter().find(|o| o.0 == k) {
+                Some(o) => v.extend(o.1.split(';').map(String::from)),
+                None => v.push(k.clone()),
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        v.retain(|e| seen.insert(e.clone()));
+        v
+    }
+}
+
+/// An extension as typed ("*.DWG", ".dwg") in the form Everything takes, or None if it could break the query.
+fn clean_ext(e: &str) -> Option<String> {
+    let e = e.trim().trim_start_matches('*').trim_start_matches('.').to_lowercase();
+    (!e.is_empty() && e.len() <= 16 && e.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')).then_some(e)
+}
+
+/// Adds the extensions typed in the box (separated by spaces, commas or semicolons) and checks them.
+fn add_exts(text: &str) {
+    FILTER.with_borrow_mut(|f| {
+        for e in text.split(|c: char| c == ';' || c == ',' || c.is_whitespace()).filter_map(clean_ext) {
+            let builtin = everything::OFFICE.iter().any(|o| o.0 == e) || everything::DEV.contains(&e.as_str());
+            if !builtin && !f.custom.contains(&e) {
+                f.custom.push(e.clone());
+            }
+            if !f.has(&e) {
+                f.on.push(e);
+            }
+        }
+    });
+}
+
+/// Filter chips of a search panel `w` wide, wrapped into rows under the query box;
+/// also the "add extension" box after them and the bottom of the last row.
+fn chip_layout(w: i32) -> (Vec<(Chip, RECT)>, RECT, i32) {
+    let f = FILTER.with_borrow(|f| f.clone());
+    let mut chips = vec![Chip::Folder];
+    chips.extend((0..everything::OFFICE.len()).map(Chip::Office));
+    chips.extend((0..f.custom.len()).map(Chip::Custom));
+    chips.push(Chip::Dev);
+    let (h, gap, edge) = (s(24), s(4), s(6));
+    let (mut x, mut y) = (edge, s(38));
+    let mut next = |cw: i32| {
+        if x + cw > w - edge && x > edge {
+            x = edge;
+            y += h + gap;
+        }
+        let r = RECT { left: x, top: y, right: x + cw, bottom: y + h };
+        x += cw + gap;
+        r
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        for c in chips {
+            let extra = if matches!(c, Chip::Custom(_)) { s(16) } else { 0 };
+            out.push((c, next(text_width(dc, &f.label(c)) + s(20) + extra)));
+        }
+        let _ = DeleteDC(dc);
+    }
+    let add = next(s(92));
+    out.extend(opt_rects(w).into_iter().enumerate().map(|(i, r)| (Chip::Opt(i), r)));
+    (out, add, add.bottom)
+}
+
+fn chip_at(w: i32, x: i32, y: i32) -> Option<Chip> {
+    let (c, r) = chip_layout(w).0.into_iter().find(|(_, r)| contains(r, x, y))?;
+    Some(match c {
+        Chip::Custom(i) if x >= r.right - s(20) => Chip::Remove(i),
+        c => c,
+    })
+}
+
+/// Lays the chips out again (their rows may change) and searches with the new filter.
+fn filter_changed() {
+    relayout();
+    run_query();
+}
+
+fn click_chip(c: Chip, host: HWND, w: i32) {
+    match c {
+        Chip::Folder => FILTER.with_borrow_mut(|f| f.folder = !f.folder),
+        Chip::Office(i) => FILTER.with_borrow_mut(|f| f.toggle(everything::OFFICE[i].0)),
+        Chip::Custom(i) => FILTER.with_borrow_mut(|f| {
+            if let Some(k) = f.custom.get(i).cloned() {
+                f.toggle(&k);
+            }
+        }),
+        Chip::Remove(i) => FILTER.with_borrow_mut(|f| {
+            if i < f.custom.len() {
+                let k = f.custom.remove(i);
+                f.on.retain(|x| *x != k);
+            }
+        }),
+        Chip::Opt(i) => {
+            let here = FILTER.with_borrow_mut(|f| {
+                let v = opt_mut(&mut f.opts, i);
+                *v = !*v;
+                f.opts.here
+            });
+            if let Some(q) = app(|a| a.search.query) {
+                set_cue(q, here);
+            }
+        }
+        Chip::Dev => {
+            // a click that just closed the popup (by taking the focus from it) should not reopen it
+            if POP_CLOSED.get().is_some_and(|t| t.elapsed().as_millis() < 300) {
+                return;
+            }
+            if let Some((_, r)) = chip_layout(w).0.into_iter().find(|(k, _)| *k == Chip::Dev) {
+                open_dev_popup(screen_pt(host, r.left, r.bottom + s(2)));
+            }
+            return;
+        }
+    }
+    filter_changed();
+}
+
+/// Suggestions for the "add extension" box (IAutoComplete pulls them through IEnumString).
+#[implement(IEnumString)]
+struct Words {
+    words: Vec<String>,
+    pos: AtomicUsize,
+}
+
+impl IEnumString_Impl for Words_Impl {
+    fn Next(&self, celt: u32, rgelt: *mut PWSTR, fetched: *mut u32) -> HRESULT {
+        let mut n = 0u32;
+        while n < celt {
+            let i = self.pos.load(Ordering::Relaxed);
+            let Some(w) = self.words.get(i) else { break };
+            let u: Vec<u16> = w.encode_utf16().chain(Some(0)).collect();
+            unsafe {
+                let p = CoTaskMemAlloc(u.len() * 2) as *mut u16;
+                if p.is_null() {
+                    break;
+                }
+                std::ptr::copy_nonoverlapping(u.as_ptr(), p, u.len());
+                *rgelt.add(n as usize) = PWSTR(p);
+            }
+            self.pos.store(i + 1, Ordering::Relaxed);
+            n += 1;
+        }
+        if !fetched.is_null() {
+            unsafe { *fetched = n };
+        }
+        if n == celt { S_OK } else { S_FALSE }
+    }
+    fn Skip(&self, celt: u32) -> HRESULT {
+        self.pos.fetch_add(celt as usize, Ordering::Relaxed);
+        S_OK
+    }
+    fn Reset(&self) -> Result<()> {
+        self.pos.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+    fn Clone(&self) -> Result<IEnumString> {
+        Ok(Words { words: self.words.clone(), pos: AtomicUsize::new(self.pos.load(Ordering::Relaxed)) }.into())
+    }
+}
+
+fn autocomplete(edit: HWND) -> Option<IAutoComplete2> {
+    let mut words: Vec<String> = everything::OFFICE
+        .iter()
+        .flat_map(|o| o.1.split(';'))
+        .chain(everything::DEV)
+        .chain(everything::MORE)
+        .map(String::from)
+        .collect();
+    words.sort();
+    words.dedup();
+    unsafe {
+        let ac: IAutoComplete2 = CoCreateInstance(&CLSID_AutoComplete, None, CLSCTX_INPROC_SERVER).ok()?;
+        let list: IEnumString = Words { words, pos: AtomicUsize::new(0) }.into();
+        ac.Init(edit, &list, PCWSTR::null(), PCWSTR::null()).ok()?;
+        let _ = ac.SetOptions((ACO_AUTOSUGGEST.0 | ACO_AUTOAPPEND.0 | ACO_UPDOWNKEYDROPSLIST.0) as u32);
+        Some(ac)
+    }
+}
+
+const ICON_FLAGS: SHGFI_FLAGS = SHGFI_FLAGS(SHGFI_SYSICONINDEX.0 | SHGFI_SMALLICON.0 | SHGFI_USEFILEATTRIBUTES.0);
+
+/// System icon index by name and kind only; the file itself is not touched.
+fn icon_index(name: &str, folder: bool) -> i32 {
+    let mut fi = SHFILEINFOW::default();
+    let attr = if folder { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+    unsafe { SHGetFileInfoW(&HSTRING::from(name), attr, Some(&mut fi), size_of::<SHFILEINFOW>() as u32, ICON_FLAGS) };
+    fi.iIcon
+}
+
+// developer filter popup: a grid of checkboxes under the "</> 개발" chip
+
+const POP_COLS: usize = 4;
+
+/// (cell rects by DEV index, "모두 해제" rect, width, height)
+fn pop_layout() -> (Vec<RECT>, RECT, i32, i32) {
+    let (cw, ch, pad, top) = (s(80), s(26), s(12), s(40));
+    let rows = everything::DEV.len().div_ceil(POP_COLS) as i32;
+    let cells = (0..everything::DEV.len())
+        .map(|i| {
+            let (c, r) = ((i % POP_COLS) as i32, (i / POP_COLS) as i32);
+            RECT { left: pad + c * cw, top: top + r * ch, right: pad + (c + 1) * cw, bottom: top + (r + 1) * ch }
+        })
+        .collect();
+    let w = 2 * pad + POP_COLS as i32 * cw;
+    let clear = RECT { left: w - pad - s(72), top: s(8), right: w - pad, bottom: s(32) };
+    (cells, clear, w, top + rows * ch + s(10))
+}
+
+fn open_dev_popup(at: POINT) {
+    let Some(main) = app(|a| a.main) else { return };
+    let (_, _, w, h) = pop_layout();
+    let mut m = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(main, &mut m);
+        let x = at.x.min(m.right - w - s(8)).max(m.left);
+        // shown without taking the focus, like a combo box list; clicks elsewhere close it
+        let Ok(pop) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("ExpliteFilterPop"),
+            None,
+            WS_POPUP | WS_BORDER,
+            x,
+            at.y,
+            w,
+            h,
+            Some(main),
+            None,
+            Some(inst()),
+            None,
+        ) else {
+            return;
+        };
+        POP.set(pop);
+        POP_HOVER.set(None);
+        let _ = ShowWindow(pop, SW_SHOWNOACTIVATE);
+    }
+}
+
+fn close_pop() {
+    let pop = POP.get();
+    if !pop.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(pop);
+        }
+    }
+}
+
+fn paint_pop(dc: HDC, rc: RECT) {
+    let t = theme();
+    let (cells, clear, _, _) = pop_layout();
+    let f = FILTER.with_borrow(|f| f.clone());
+    let hover = POP_HOVER.get();
+    fill(dc, rc, t.bg);
+    frame(dc, rc, t.border(), 1);
+    text(dc, RECT { left: s(14), top: s(8), right: clear.left, bottom: s(32) }, tr(T::DevTitle), t.fg, FONT.get(), DT_LEFT);
+    let hot = hover == Some(usize::MAX);
+    text(dc, clear, tr(T::ClearAll), if hot { t.accent } else { t.dim() }, FONT.get(), DT_RIGHT);
+    for (i, r) in cells.iter().enumerate() {
+        let ext = everything::DEV[i];
+        let on = f.has(ext);
+        if hover == Some(i) {
+            round(dc, *r, theme::mix(t.bg, t.fg, 0.08));
+        }
+        let bx = RECT { left: r.left + s(6), top: r.top + s(6), right: r.left + s(20), bottom: r.bottom - s(6) };
+        if on {
+            round(dc, bx, t.accent);
+            glyph(dc, bx, G_CHECK, t.on_accent(), ICON_SM.get());
+        } else {
+            frame(dc, bx, t.dim(), 1);
+        }
+        text(dc, RECT { left: r.left + s(26), ..*r }, ext, if on { t.fg } else { t.dim() }, FONT.get(), DT_LEFT);
+    }
+}
+
+fn pop_hit(x: i32, y: i32) -> Option<usize> {
+    let (cells, clear, _, _) = pop_layout();
+    if contains(&clear, x, y) {
+        return Some(usize::MAX);
+    }
+    cells.iter().position(|r| contains(r, x, y))
+}
+
+extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                buffered(hwnd, paint_pop);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_xy(lp);
+                let h = pop_hit(x, y);
+                if POP_HOVER.replace(h) != h {
+                    invalidate(hwnd);
+                }
+                track_leave(hwnd);
+            }
+            WM_MOUSELEAVE => {
+                POP_HOVER.set(None);
+                invalidate(hwnd);
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                match pop_hit(x, y) {
+                    Some(usize::MAX) => FILTER.with_borrow_mut(|f| f.on.retain(|k| !everything::DEV.contains(&k.as_str()))),
+                    Some(i) => FILTER.with_borrow_mut(|f| f.toggle(everything::DEV[i])),
+                    None => return LRESULT(0),
+                }
+                invalidate(hwnd);
+                filter_changed();
+            }
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_DESTROY => {
+                POP.set(HWND::default());
+                POP_CLOSED.set(Some(std::time::Instant::now()));
+            }
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+        LRESULT(0)
+    }
+}
+
+// ---------- settings window ----------
+
+#[derive(Clone, Copy, PartialEq)]
+enum SetHit {
+    Page(usize),
+    Theme(usize),
+    Motion,
+    Net,
+    Reindex,
+    Lang(usize),
+}
+
+#[derive(Default)]
+struct SetUi {
+    hwnd: HWND,
+    page: usize,
+    /// clickable rectangles from the last paint
+    hits: Vec<(SetHit, RECT)>,
+    hover: Option<SetHit>,
+    /// extra drives found when the Everything page was opened
+    drives: Vec<(String, String)>,
+    /// the window is invisible while its picture grows out of the settings button
+    opening: bool,
+    /// selection highlights of the page list [0] and of the page's rows [1]: where each started
+    /// sliding from and when, and where each was last drawn
+    slide: [Option<(i32, std::time::Instant)>; 2],
+    drawn: [i32; 2],
+}
+
+/// frames of the sliding selection highlights
+const TIMER_SLIDE: usize = 2;
+
+/// Top edge for highlight `k` heading to `to`, as it slides; records where it was drawn.
+fn slid(k: usize, to: i32) -> i32 {
+    SET.with_borrow_mut(|s| {
+        let y = match s.slide[k] {
+            Some((from, t0)) => anim::lerp(from, to, anim::ease(t0.elapsed().as_secs_f32() * 1000.0)),
+            None => to,
+        };
+        s.drawn[k] = y;
+        y
+    })
+}
+
+/// Starts highlight `k` sliding from where it is now to the newly chosen row.
+fn slide_from_here(hwnd: HWND, k: usize) {
+    if !motion_allowed() {
+        return;
+    }
+    SET.with_borrow_mut(|s| s.slide[k] = Some((s.drawn[k], std::time::Instant::now())));
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_SLIDE, 10, None);
+    }
+}
+
+fn slide_tick(hwnd: HWND) {
+    let moving = SET.with_borrow(|s| s.slide.iter().flatten().any(|(_, t0)| t0.elapsed().as_secs_f32() * 1000.0 < anim::MS));
+    invalidate(hwnd);
+    unsafe {
+        let _ = UpdateWindow(hwnd);
+        if moving {
+            let _ = DwmFlush();
+        } else {
+            let _ = KillTimer(Some(hwnd), TIMER_SLIDE);
+            SET.with_borrow_mut(|s| s.slide = [None, None]);
+        }
+    }
+}
+
+/// The settings button, in screen coordinates.
+fn settings_button() -> Option<RECT> {
+    app(|a| {
+        let r = a.bar.iter().find(|b| b.0 == Cmd::Settings)?.1;
+        let p = screen_pt(a.main, r.left, r.top);
+        Some(RECT { left: p.x, top: p.y, right: p.x + r.right - r.left, bottom: p.y + r.bottom - r.top })
+    })
+    .flatten()
+}
+
+/// Plays a picture of window `pic` (on screen at `win`) growing out of the settings button, or
+/// shrinking into it, in a see-through window above everything. False when that cannot be done.
+fn genie(pic: comp::Pic, win: RECT, open: bool) -> bool {
+    let (Some(btn), Some(main)) = (settings_button(), app(|a| a.main)) else { return false };
+    let u = RECT { left: win.left.min(btn.left), top: win.top.min(btn.top), right: win.right.max(btn.right), bottom: win.bottom.max(btn.bottom) };
+    let Ok(fx) = (unsafe {
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            w!("ExpliteFx"),
+            None,
+            WS_POPUP,
+            u.left,
+            u.top,
+            u.right - u.left,
+            u.bottom - u.top,
+            Some(main),
+            None,
+            Some(inst()),
+            None,
+        )
+    }) else {
+        return false;
+    };
+    let local = |r: RECT| RECT { left: r.left - u.left, top: r.top - u.top, right: r.right - u.left, bottom: r.bottom - u.top };
+    let (big, small) = (local(win), sized_on(local(btn), local(win), btn.right - btn.left));
+    let (from, to, fade) = if open { (small, big, (0.0, 1.0)) } else { (big, small, (1.0, 0.0)) };
+    if !comp::show(fx, &[comp::Layer { pic, from, to, fade, scale: true }]) {
+        unsafe {
+            let _ = DestroyWindow(fx);
+        }
+        return false;
+    }
+    unsafe {
+        let _ = ShowWindow(fx, SW_SHOWNOACTIVATE);
+        SetTimer(Some(fx), 1, anim::MS as u32 + 20, None);
+    }
+    true
+}
+
+/// The see-through window a genie plays in; it lets clicks through and goes away when done.
+extern "system" fn fx_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_ERASEBKGND => LRESULT(1),
+            WM_TIMER => {
+                let _ = KillTimer(Some(hwnd), 1);
+                // an opening settings window shows itself in the picture's place
+                let set = SET.with_borrow_mut(|s| std::mem::take(&mut s.opening).then_some(s.hwnd));
+                if let Some(set) = set {
+                    let _ = SetLayeredWindowAttributes(set, COLORREF(0), 255, LWA_ALPHA);
+                    let _ = DwmFlush();
+                }
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                comp::forget(hwnd);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+const SET_PAGES: [T; 4] = [T::PageTheme, T::PageSearch, T::PageLang, T::PagePerf];
+
+fn open_settings() {
+    let old = SET.with_borrow(|s| s.hwnd);
+    unsafe {
+        if !old.is_invalid() && IsWindow(Some(old)).as_bool() {
+            let _ = SetForegroundWindow(old);
+            return;
+        }
+        let Some(main) = app(|a| a.main) else { return };
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        let mut r = RECT { left: 0, top: 0, right: s(640), bottom: s(470) };
+        let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE::default(), DPI.get() as u32);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let mut m = RECT::default();
+        let _ = GetWindowRect(main, &mut m);
+        let motion = motion_allowed();
+        let Ok(hwnd) = CreateWindowExW(
+            if motion { WS_EX_LAYERED } else { WINDOW_EX_STYLE::default() },
+            w!("ExpliteSettings"),
+            &HSTRING::from(tr(T::SettingsTitle)),
+            style,
+            (m.left + m.right - w) / 2,
+            (m.top + m.bottom - h) / 2,
+            w,
+            h,
+            Some(main),
+            None,
+            Some(inst()),
+            None,
+        ) else {
+            return;
+        };
+        SET.with_borrow_mut(|s| {
+            s.hwnd = hwnd;
+            s.hover = None;
+            s.drives = if s.page == 1 { extra_drives() } else { vec![] };
+            s.opening = false;
+            s.slide = [None, None];
+        });
+        dwm_theme(hwnd);
+        // our genie replaces the system's open/close zoom, and with animations off there is none
+        let off = BOOL(1);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, 4);
+        if motion {
+            // the window stays clear until the genie is done
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        if motion {
+            let _ = UpdateWindow(hwnd);
+            let _ = DwmFlush();
+            let played = comp::grab_window(hwnd).is_some_and(|(pic, r)| genie(pic, r, true));
+            if played {
+                SET.with_borrow_mut(|s| s.opening = true);
+            } else {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            }
+        }
+    }
+}
+
+fn paint_settings(dc: HDC, rc: RECT) {
+    let t = theme();
+    let (page, hover, drives) = SET.with_borrow(|s| (s.page, s.hover, s.drives.clone()));
+    let font = FONT.get();
+    let mut hits = Vec::new();
+    let side = s(176);
+    fill(dc, rc, t.bg);
+    fill(dc, RECT { right: side, ..rc }, t.side);
+    let y = slid(0, s(14) + page as i32 * s(38));
+    let r = RECT { left: s(10), top: y, right: side - s(10), bottom: y + s(34) };
+    round(dc, r, theme::mix(t.side, t.accent, 0.16));
+    fill(dc, RECT { left: r.left, top: r.top + s(9), right: r.left + s(3), bottom: r.bottom - s(9) }, t.accent);
+    for (i, name) in SET_PAGES.iter().enumerate() {
+        let y = s(14) + i as i32 * s(38);
+        let r = RECT { left: s(10), top: y, right: side - s(10), bottom: y + s(34) };
+        if page != i && hover == Some(SetHit::Page(i)) {
+            round(dc, r, theme::mix(t.side, t.fg, 0.08));
+        }
+        text(dc, RECT { left: r.left + s(14), ..r }, tr(*name), t.fg, font, DT_LEFT);
+        hits.push((SetHit::Page(i), r));
+    }
+    let (x0, x1) = (side + s(28), rc.right - s(28));
+    let line = |y: i32, h: i32| RECT { left: x0, top: y, right: x1, bottom: y + h };
+    text(dc, line(s(14), s(34)), tr(SET_PAGES[page]), t.fg, font, DT_LEFT);
+    fill(dc, RECT { top: s(50), bottom: s(51), ..line(0, 0) }, t.border());
+    // the chosen row's highlight, sliding between rows
+    let row = match page {
+        0 => Some(THEME.get()),
+        2 => i18n::LANGS.iter().position(|(l, _, _)| *l == LANG.get()),
+        _ => None,
+    };
+    if let Some(k) = row {
+        let r = line(slid(1, s(62) + k as i32 * s(33)), s(30));
+        round(dc, r, theme::mix(t.bg, t.accent, 0.14));
+    }
+    if page == 0 {
+        for (i, th) in theme::THEMES.iter().enumerate() {
+            let r = line(s(62) + i as i32 * s(33), s(30));
+            let cur = i == THEME.get();
+            if !cur && hover == Some(SetHit::Theme(i)) {
+                round(dc, r, theme::mix(t.bg, t.fg, 0.07));
+            }
+            // a small preview: title, file list and accent colors of that theme
+            for (k, c) in [th.title, th.bg, th.accent].iter().enumerate() {
+                let x = r.left + s(10) + k as i32 * s(16);
+                let sw = RECT { left: x, top: r.top + s(8), right: x + s(14), bottom: r.bottom - s(8) };
+                fill(dc, sw, *c);
+                frame(dc, sw, t.border(), 1);
+            }
+            text(dc, RECT { left: r.left + s(68), ..r }, th.name, t.fg, font, DT_LEFT);
+            if cur {
+                glyph(dc, RECT { left: r.right - s(36), ..r }, G_CHECK, t.accent, ICON_MD.get());
+            }
+            hits.push((SetHit::Theme(i), r));
+        }
+    } else if page == 2 {
+        let cur = LANG.get();
+        for (i, (l, _, name)) in i18n::LANGS.iter().enumerate() {
+            let r = line(s(62) + i as i32 * s(33), s(30));
+            if *l == cur {
+                glyph(dc, RECT { left: r.right - s(36), ..r }, G_CHECK, t.accent, ICON_MD.get());
+            } else if hover == Some(SetHit::Lang(i)) {
+                round(dc, r, theme::mix(t.bg, t.fg, 0.07));
+            }
+            text(dc, RECT { left: r.left + s(14), ..r }, name, t.fg, font, DT_LEFT);
+            hits.push((SetHit::Lang(i), r));
+        }
+        let y = s(62) + i18n::LANGS.len() as i32 * s(33) + s(10);
+        para(dc, RECT { left: x0, top: y, right: x1, bottom: rc.bottom - s(8) }, tr(T::LangNote), t.dim(), font);
+    } else if page == 3 {
+        let r = line(s(62), s(34));
+        if hover == Some(SetHit::Motion) {
+            round(dc, r, theme::mix(t.bg, t.fg, 0.07));
+        }
+        let bx = RECT { left: r.left + s(8), top: r.top + s(8), right: r.left + s(26), bottom: r.bottom - s(8) };
+        if MOTION.get() {
+            round(dc, bx, t.accent);
+            glyph(dc, bx, G_CHECK, t.on_accent(), ICON_SM.get());
+        } else {
+            frame(dc, bx, t.dim(), 1);
+        }
+        text(dc, RECT { left: r.left + s(38), ..r }, tr(T::Motion), t.fg, font, DT_LEFT);
+        hits.push((SetHit::Motion, r));
+        para(dc, RECT { left: x0, top: s(104), right: x1, bottom: rc.bottom - s(8) }, tr(T::MotionNote), t.dim(), font);
+    } else {
+        let bundled = ev_running(everything::BUNDLED_CLASS);
+        let installed = everything::WINDOW_CLASSES.iter().any(|c| *c != everything::BUNDLED_CLASS && ev_running(c));
+        let mut state = String::from(if installed {
+            tr(T::EngInstalled)
+        } else if bundled {
+            tr(T::EngBundledOn)
+        } else {
+            tr(T::EngBundledOff)
+        });
+        if app(|a| a.indexing) == Some(true) {
+            state += tr(T::NetIndexing);
+        } else if ev_running(everything::NET_CLASS) {
+            state += tr(T::NetReady);
+        }
+        text(dc, line(s(62), s(24)), &state, t.dim(), font, DT_LEFT);
+
+        let r = line(s(96), s(34));
+        if hover == Some(SetHit::Net) {
+            round(dc, r, theme::mix(t.bg, t.fg, 0.07));
+        }
+        let bx = RECT { left: r.left + s(8), top: r.top + s(8), right: r.left + s(26), bottom: r.bottom - s(8) };
+        if EV_NET.get() {
+            round(dc, bx, t.accent);
+            glyph(dc, bx, G_CHECK, t.on_accent(), ICON_SM.get());
+        } else {
+            frame(dc, bx, t.dim(), 1);
+        }
+        text(dc, RECT { left: r.left + s(38), ..r }, tr(T::NetToggle), t.fg, font, DT_LEFT);
+        hits.push((SetHit::Net, r));
+        let notes = [
+            tr(T::NetNote1),
+            tr(T::NetNote2),
+        ];
+        for (i, n) in notes.iter().enumerate() {
+            text(dc, line(s(132) + i as i32 * s(20), s(20)), n, t.dim(), font, DT_LEFT | DT_END_ELLIPSIS);
+        }
+
+        text(dc, line(s(188), s(24)), tr(T::DrivesNow), t.fg, font, DT_LEFT);
+        let mut y = s(214);
+        if drives.is_empty() {
+            text(dc, line(y, s(22)), tr(T::NoneFound), t.dim(), font, DT_LEFT);
+            y += s(22);
+        }
+        for (d, what) in drives.iter().take(8) {
+            text(dc, line(y, s(22)), &format!("{d}    {what}"), t.dim(), font, DT_LEFT | DT_END_ELLIPSIS);
+            y += s(22);
+        }
+        let b = RECT { left: x0, top: y + s(14), right: x0 + s(150), bottom: y + s(46) };
+        round(dc, b, if hover == Some(SetHit::Reindex) { theme::mix(t.accent, 0x000000, 0.15) } else { t.accent });
+        text(dc, b, tr(T::Reindex), t.on_accent(), font, DT_CENTER);
+        hits.push((SetHit::Reindex, b));
+        text(
+            dc,
+            RECT { left: b.right + s(14), right: x1, ..b },
+            tr(T::ReindexWhen),
+            t.dim(),
+            font,
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+    }
+    SET.with_borrow_mut(|s| s.hits = hits);
+}
+
+fn ev_running(class: &str) -> bool {
+    unsafe { FindWindowW(&HSTRING::from(class), None) }.is_ok_and(|h| !h.is_invalid())
+}
+
+fn settings_hit(x: i32, y: i32) -> Option<SetHit> {
+    SET.with_borrow(|s| s.hits.iter().find(|(_, r)| contains(r, x, y)).map(|h| h.0))
+}
+
+extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                buffered(hwnd, paint_settings);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_xy(lp);
+                let h = settings_hit(x, y);
+                if SET.with_borrow_mut(|s| std::mem::replace(&mut s.hover, h) != h) {
+                    invalidate(hwnd);
+                }
+                track_leave(hwnd);
+            }
+            WM_MOUSELEAVE => {
+                if SET.with_borrow_mut(|s| s.hover.take().is_some()) {
+                    invalidate(hwnd);
+                }
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                match settings_hit(x, y) {
+                    Some(SetHit::Page(i)) => {
+                        slide_from_here(hwnd, 0);
+                        SET.with_borrow_mut(|s| {
+                            s.slide[1] = None;
+                            s.page = i;
+                            s.drives = if i == 1 { extra_drives() } else { vec![] };
+                        })
+                    }
+                    Some(SetHit::Theme(i)) => {
+                        slide_from_here(hwnd, 1);
+                        apply_theme(i)
+                    }
+                    Some(SetHit::Lang(i)) => {
+                        slide_from_here(hwnd, 1);
+                        apply_lang(i18n::LANGS[i].0)
+                    }
+                    Some(SetHit::Motion) => MOTION.set(!MOTION.get()),
+                    Some(SetHit::Net) => {
+                        EV_NET.set(!EV_NET.get());
+                        sync_net();
+                    }
+                    Some(SetHit::Reindex) => {
+                        SET.with_borrow_mut(|s| s.drives = extra_drives());
+                        end_net(3000);
+                        sync_net();
+                    }
+                    None => {}
+                }
+                invalidate(hwnd);
+            }
+            WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            WM_CLOSE => {
+                // its picture shrinks into the settings button while the window itself goes at once
+                let layered = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0;
+                let opening = SET.with_borrow(|s| s.opening);
+                if layered && !opening && motion_allowed() {
+                    if comp::grab_window(hwnd).is_some_and(|(pic, r)| genie(pic, r, false)) {
+                        comp::sync();
+                    }
+                }
+                let _ = DestroyWindow(hwnd);
+            }
+            WM_TIMER if wp.0 == TIMER_SLIDE => slide_tick(hwnd),
+            WM_DESTROY => SET.with_borrow_mut(|s| {
+                s.hwnd = HWND::default();
+                s.opening = false;
+            }),
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+        LRESULT(0)
+    }
+}
+
+// ---------- first-run tour ----------
+
+/// What a tour page points at in the main window.
+#[derive(Clone, Copy)]
+enum Spot {
+    Bar(&'static [Cmd]),
+    Tabs,
+    Addr,
+}
+
+/// (spot, title, body) of each tour page.
+const INTRO: [(Spot, T, T); 7] = [
+    (Spot::Bar(&[Cmd::Tree]), T::Tour1T, T::Tour1B),
+    (Spot::Bar(&[Cmd::Split(1), Cmd::Split(2), Cmd::Split(3), Cmd::Split(4)]), T::Tour2T, T::Tour2B),
+    (Spot::Tabs, T::Tour3T, T::Tour3B),
+    (Spot::Addr, T::Tour4T, T::Tour4B),
+    (Spot::Bar(&[Cmd::Search]), T::Tour5T, T::Tour5B),
+    (Spot::Bar(&[Cmd::Help, Cmd::Search, Cmd::Settings]), T::Tour6T, T::Tour6B),
+    (Spot::Bar(&[Cmd::Settings]), T::Tour7T, T::Tour7B),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum IntroHit {
+    Skip,
+    Prev,
+    Next,
+}
+
+/// The tour: `dim` darkens the main window except the spot, `hwnd` is the callout box.
+#[derive(Default)]
+struct IntroUi {
+    hwnd: HWND,
+    dim: HWND,
+    step: usize,
+    body_h: i32,
+    hits: Vec<(IntroHit, RECT)>,
+    hover: Option<IntroHit>,
+    /// spot (main client) and callout box (screen) as last placed
+    shown: Option<(RECT, RECT)>,
+    /// moving to another page: when it started, where spot and callout were, and a picture of the
+    /// old callout that fades out over the new one
+    moving: Option<(std::time::Instant, RECT, RECT, HBITMAP)>,
+}
+
+const CALLOUT_W: i32 = 340;
+const CALLOUT_PAD: i32 = 20;
+
+/// The spot of page `step` in main-window client coordinates.
+fn spot_rect(step: usize) -> Option<RECT> {
+    app(|a| {
+        let union = |rs: &mut dyn Iterator<Item = RECT>| {
+            rs.reduce(|u, r| RECT {
+                left: u.left.min(r.left),
+                top: u.top.min(r.top),
+                right: u.right.max(r.right),
+                bottom: u.bottom.max(r.bottom),
+            })
+        };
+        let pane = a.rects.first().copied();
+        match INTRO[step].0 {
+            Spot::Bar(cmds) => union(&mut a.bar.iter().filter(|(c, _)| cmds.contains(c)).map(|b| b.1)),
+            Spot::Tabs => pane.map(|r| RECT { bottom: r.top + tab_h(), ..r }),
+            Spot::Addr => pane.map(|r| RECT { top: r.top + tab_h(), bottom: r.top + tab_h() + addr_h(), ..r }),
+        }
+    })
+    .flatten()
+}
+
+/// Starts the tour on page 1. `activate` is false when explite itself was started without taking the focus.
+fn open_intro(activate: bool) {
+    close_intro();
+    let Some(main) = app(|a| a.main) else { return };
+    unsafe {
+        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let Ok(dim) = CreateWindowExW(ex, w!("ExpliteDim"), None, WS_POPUP, 0, 0, 1, 1, Some(main), None, Some(inst()), None)
+        else {
+            return;
+        };
+        let _ = SetLayeredWindowAttributes(dim, COLORREF(0), 120, LWA_ALPHA);
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("ExpliteIntro"),
+            &HSTRING::from(tr(T::TourTitle)),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            Some(dim),
+            None,
+            Some(inst()),
+            None,
+        ) else {
+            let _ = DestroyWindow(dim);
+            return;
+        };
+        let round = 2u32; // DWMWCP_ROUND, Windows 11
+        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(33), &round as *const _ as _, 4);
+        dwm_theme(hwnd);
+        INTRO_UI.with_borrow_mut(|i| *i = IntroUi { hwnd, dim, ..Default::default() });
+        place_intro();
+        let show = if activate { SW_SHOW } else { SW_SHOWNOACTIVATE };
+        let _ = ShowWindow(dim, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(hwnd, show);
+    }
+}
+
+fn close_intro() {
+    let h = INTRO_UI.with_borrow(|i| i.hwnd);
+    if !h.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
+}
+
+/// Where the spot (main client) and the callout box (screen) of the current page go.
+fn intro_target() -> Option<(RECT, RECT)> {
+    let step = INTRO_UI.with_borrow(|i| i.step);
+    let (main, spot) = (app(|a| a.main)?, spot_rect(step)?);
+    unsafe {
+        let mut c = RECT::default();
+        let _ = GetClientRect(main, &mut c);
+        let o = screen_pt(main, 0, 0);
+        let p = s(4);
+        // callout height follows its text
+        let (cw, pad) = (s(CALLOUT_W), s(CALLOUT_PAD));
+        let mut w: Vec<u16> = tr(INTRO[step].2).encode_utf16().collect();
+        let mut r = RECT { left: 0, top: 0, right: cw - 2 * pad, bottom: 0 };
+        let dc = CreateCompatibleDC(None);
+        SelectObject(dc, FONT.get().into());
+        DrawTextW(dc, &mut w, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        let _ = DeleteDC(dc);
+        let body_h = r.bottom;
+        INTRO_UI.with_borrow_mut(|i| i.body_h = body_h);
+        let ch = pad + s(24) + s(12) + s(26) + s(6) + body_h + s(18) + s(14) + s(36) + pad;
+
+        let gapv = s(14);
+        let below = spot.bottom + p + gapv;
+        let y = if below + ch <= c.bottom { below } else { (spot.top - p - gapv - ch).max(0) };
+        let x = spot.left.clamp(s(8), (c.right - cw - s(8)).max(s(8)));
+        Some((spot, RECT { left: o.x + x, top: o.y + y, right: o.x + x + cw, bottom: o.y + y + ch }))
+    }
+}
+
+/// Fits the dim layer over the main window with a hole at `spot`, and puts the callout at `box_`.
+fn intro_apply(spot: RECT, box_: RECT) {
+    let (hwnd, dim) = INTRO_UI.with_borrow(|i| (i.hwnd, i.dim));
+    let Some(main) = app(|a| a.main) else { return };
+    if hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        let mut c = RECT::default();
+        let _ = GetClientRect(main, &mut c);
+        let o = screen_pt(main, 0, 0);
+        let _ = SetWindowPos(dim, None, o.x, o.y, c.right, c.bottom, SWP_NOACTIVATE | SWP_NOZORDER);
+        let p = s(4);
+        let all = CreateRectRgn(0, 0, c.right, c.bottom);
+        let hole = CreateRoundRectRgn(spot.left - p, spot.top - p, spot.right + p + 1, spot.bottom + p + 1, s(12), s(12));
+        CombineRgn(Some(all), Some(all), Some(hole), RGN_DIFF);
+        let _ = DeleteObject(hole.into());
+        SetWindowRgn(dim, Some(all), true); // the window owns the region now
+        let _ = SetWindowPos(hwnd, None, box_.left, box_.top, box_.right - box_.left, box_.bottom - box_.top, SWP_NOACTIVATE | SWP_NOZORDER);
+        INTRO_UI.with_borrow_mut(|i| i.shown = Some((spot, box_)));
+        invalidate(hwnd);
+    }
+}
+
+/// Puts the tour in place at once (the window moved or changed size).
+fn place_intro() {
+    end_intro_move();
+    if let Some((spot, box_)) = intro_target() {
+        intro_apply(spot, box_);
+    }
+}
+
+fn end_intro_move() {
+    let (hwnd, m) = INTRO_UI.with_borrow_mut(|i| (i.hwnd, i.moving.take()));
+    if let Some((_, _, _, pic)) = m {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), 1);
+            let _ = DeleteObject(pic.into());
+        }
+    }
+}
+
+/// One frame of the move between pages: the hole and the callout glide, the old text fades out.
+fn intro_tick() {
+    let Some((t0, spot0, box0)) = INTRO_UI.with_borrow(|i| i.moving.map(|m| (m.0, m.1, m.2))) else { return };
+    let Some((spot1, box1)) = intro_target() else { return };
+    let e = anim::ease(t0.elapsed().as_secs_f32() * 1000.0);
+    intro_apply(lerp_rect(spot0, spot1, e), lerp_rect(box0, box1, e));
+    let hwnd = INTRO_UI.with_borrow(|i| i.hwnd);
+    unsafe {
+        let _ = UpdateWindow(hwnd);
+        let _ = DwmFlush();
+    }
+    if e >= 1.0 {
+        end_intro_move();
+        invalidate(hwnd);
+    }
+}
+
+/// Word-wrapped text, top-aligned.
+fn para(dc: HDC, r: RECT, s: &str, rgb: u32, font: HFONT) {
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    let mut r = r;
+    unsafe {
+        SelectObject(dc, font.into());
+        SetTextColor(dc, cr(rgb));
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(dc, &mut w, &mut r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+    }
+}
+
+fn paint_intro(dc: HDC, rc: RECT) {
+    let t = theme();
+    let (step, hover, body_h) = INTRO_UI.with_borrow(|i| (i.step, i.hover, i.body_h));
+    let (title, body) = (tr(INTRO[step].1), tr(INTRO[step].2));
+    let (font, pad, n, last) = (FONT.get(), s(CALLOUT_PAD), INTRO.len(), step + 1 == INTRO.len());
+    let mut hits = Vec::new();
+    fill(dc, rc, t.bg);
+    frame(dc, rc, t.border(), 1);
+
+    let badge = RECT { left: pad, top: pad, right: pad + s(46), bottom: pad + s(24) };
+    round(dc, badge, theme::mix(t.bg, t.accent, 0.14));
+    text(dc, badge, &format!("{} / {n}", step + 1), t.accent, font, DT_CENTER);
+    let x = RECT { left: rc.right - pad - s(24), top: pad, right: rc.right - pad + s(4), bottom: pad + s(24) };
+    if hover == Some(IntroHit::Skip) {
+        round(dc, x, theme::mix(t.bg, t.fg, 0.08));
+    }
+    glyph(dc, x, G_CLOSE, t.dim(), ICON_SM.get());
+    hits.push((IntroHit::Skip, x));
+
+    let ty = badge.bottom + s(12);
+    text(dc, RECT { left: pad, top: ty, right: rc.right - pad, bottom: ty + s(26) }, title, t.fg, TITLE.get(), DT_LEFT);
+    let by = ty + s(26) + s(6);
+    para(dc, RECT { left: pad, top: by, right: rc.right - pad, bottom: by + body_h }, body, t.dim(), font);
+
+    let dy = by + body_h + s(14);
+    let dw = s(10);
+    let x0 = rc.right / 2 - n as i32 * dw / 2;
+    unsafe {
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SelectObject(dc, GetStockObject(DC_PEN));
+        for i in 0..n {
+            let (c, d) = if i == step { (t.accent, s(7)) } else { (t.border(), s(5)) };
+            let (mx, my) = (x0 + i as i32 * dw + dw / 2, dy);
+            SetDCBrushColor(dc, cr(c));
+            SetDCPenColor(dc, cr(c));
+            let _ = Ellipse(dc, mx - d / 2, my - d / 2, mx - d / 2 + d, my - d / 2 + d);
+        }
+    }
+
+    let (bt, bh) = (rc.bottom - pad - s(36), s(36));
+    // button widths follow their words, which differ a lot between languages
+    let bw = |t: T| (text_width(dc, tr(t)) + s(32)).max(s(64));
+    let label = if last { T::Done } else { T::Next };
+    let next = RECT { left: rc.right - pad - bw(label), top: bt, right: rc.right - pad, bottom: bt + bh };
+    round(dc, next, if hover == Some(IntroHit::Next) { theme::mix(t.accent, 0x000000, 0.15) } else { t.accent });
+    text(dc, next, tr(label), t.on_accent(), font, DT_CENTER);
+    hits.push((IntroHit::Next, next));
+    let prev = RECT { left: next.left - s(8) - bw(T::Prev), right: next.left - s(8), ..next };
+    let hot = step > 0 && hover == Some(IntroHit::Prev);
+    pill(dc, prev, if hot { theme::mix(t.bg, t.fg, 0.08) } else { t.bg }, t.border());
+    text(dc, prev, tr(T::Prev), if step > 0 { t.fg } else { theme::mix(t.bg, t.fg, 0.35) }, font, DT_CENTER);
+    if step > 0 {
+        hits.push((IntroHit::Prev, prev));
+    }
+    if let Some((t0, _, b0, pic)) = INTRO_UI.with_borrow(|i| i.moving) {
+        let a = 1.0 - anim::ease(t0.elapsed().as_secs_f32() * 1000.0);
+        let (w, h) = ((b0.right - b0.left).min(rc.right), (b0.bottom - b0.top).min(rc.bottom));
+        unsafe {
+            let mem = CreateCompatibleDC(Some(dc));
+            let old = SelectObject(mem, pic.into());
+            let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (a * 255.0) as u8, AlphaFormat: 0 };
+            let _ = AlphaBlend(dc, 0, 0, w, h, mem, 0, 0, w, h, bf);
+            SelectObject(mem, old);
+            let _ = DeleteDC(mem);
+        }
+    }
+    if !last {
+        let skip = RECT { left: pad - s(8), top: bt, right: pad - s(8) + bw(T::Skip), bottom: bt + bh };
+        if hover == Some(IntroHit::Skip) {
+            round(dc, skip, theme::mix(t.bg, t.fg, 0.08));
+        }
+        text(dc, skip, tr(T::Skip), t.accent, font, DT_CENTER);
+        hits.push((IntroHit::Skip, skip));
+    }
+    INTRO_UI.with_borrow_mut(|i| i.hits = hits);
+}
+
+/// Moves to page `to`; past the last page the tour ends.
+fn intro_go(to: usize) {
+    if to >= INTRO.len() {
+        close_intro();
+        return;
+    }
+    let (hwnd, shown, step) = INTRO_UI.with_borrow(|i| (i.hwnd, i.shown, i.step));
+    end_intro_move();
+    INTRO_UI.with_borrow_mut(|i| i.step = to);
+    let Some((spot, box_)) = shown.filter(|_| to != step && motion_allowed()) else {
+        place_intro();
+        return;
+    };
+    // a picture of the page being left, to fade out over the new one
+    let (w, h) = (box_.right - box_.left, box_.bottom - box_.top);
+    unsafe {
+        let src = GetDC(Some(hwnd));
+        let mem = CreateCompatibleDC(Some(src));
+        let pic = CreateCompatibleBitmap(src, w, h);
+        let old = SelectObject(mem, pic.into());
+        let _ = BitBlt(mem, 0, 0, w, h, Some(src), 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        let _ = DeleteDC(mem);
+        ReleaseDC(Some(hwnd), src);
+        INTRO_UI.with_borrow_mut(|i| i.moving = Some((std::time::Instant::now(), spot, box_, pic)));
+        SetTimer(Some(hwnd), 1, 10, None);
+    }
+    intro_tick();
+}
+
+extern "system" fn intro_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                buffered(hwnd, paint_intro);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_xy(lp);
+                let h = INTRO_UI.with_borrow(|i| i.hits.iter().find(|(_, r)| contains(r, x, y)).map(|h| h.0));
+                if INTRO_UI.with_borrow_mut(|i| std::mem::replace(&mut i.hover, h) != h) {
+                    invalidate(hwnd);
+                }
+                track_leave(hwnd);
+            }
+            WM_MOUSELEAVE => {
+                if INTRO_UI.with_borrow_mut(|i| i.hover.take().is_some()) {
+                    invalidate(hwnd);
+                }
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                let (step, hit) =
+                    INTRO_UI.with_borrow(|i| (i.step, i.hits.iter().find(|(_, r)| contains(r, x, y)).map(|h| h.0)));
+                match hit {
+                    Some(IntroHit::Skip) => intro_go(INTRO.len()),
+                    Some(IntroHit::Prev) => intro_go(step.saturating_sub(1)),
+                    Some(IntroHit::Next) => intro_go(step + 1),
+                    None => {}
+                }
+            }
+            WM_KEYDOWN => {
+                let step = INTRO_UI.with_borrow(|i| i.step);
+                match VIRTUAL_KEY(wp.0 as u16) {
+                    VK_ESCAPE => intro_go(INTRO.len()),
+                    VK_RIGHT | VK_RETURN | VK_SPACE => intro_go(step + 1),
+                    VK_LEFT => intro_go(step.saturating_sub(1)),
+                    _ => return DefWindowProcW(hwnd, msg, wp, lp),
+                }
+            }
+            WM_TIMER if wp.0 == 1 => intro_tick(),
+            WM_DESTROY => {
+                end_intro_move();
+                let dim = INTRO_UI.with_borrow_mut(|i| std::mem::take(i).dim);
+                let _ = DestroyWindow(dim);
+                INTRO_SEEN.set(true);
+            }
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+        LRESULT(0)
+    }
+}
+
+/// The dark layer around the spot: swallows clicks, never takes the focus.
+extern "system" fn dim_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => buffered(hwnd, |dc, rc| fill(dc, rc, 0x000000)),
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN => {}
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+        LRESULT(0)
+    }
+}
+
+// ---------- input ----------
+
+fn focus_class_is_edit() -> bool {
+    let mut buf = [0u16; 16];
+    let len = unsafe { GetClassNameW(GetFocus(), &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..len]).eq_ignore_ascii_case("Edit")
+}
+
+/// App-level keys. Returns true when consumed.
+fn handle_key(msg: &MSG) -> bool {
+    let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    let alt = msg.message == WM_SYSKEYDOWN;
+    let focus = unsafe { GetFocus() };
+    let Some((rename, addrs, query, ext, list, active)) = app(|a| {
+        (
+            a.rename.map(|r| r.2),
+            a.panes.iter().map(|p| p.addr).collect::<Vec<_>>(),
+            a.search.query,
+            a.search.ext,
+            a.search.list,
+            a.active,
+        )
+    }) else {
+        return false;
+    };
+
+    if vk == VK_ESCAPE && !POP.get().is_invalid() {
+        close_pop();
+        return true;
+    }
+    if rename == Some(focus) {
+        match vk {
+            VK_RETURN => commit_rename(true),
+            VK_ESCAPE => commit_rename(false),
+            _ => return false,
+        }
+        return true;
+    }
+    if let Some(p) = addrs.iter().position(|&h| h == focus) {
+        match vk {
+            VK_RETURN => go_address(p),
+            VK_ESCAPE => {
+                set_text(focus, "");
+                refresh_labels();
+                if let Some((_, eb)) = active_eb() {
+                    focus_view(&eb);
+                }
+            }
+            _ if !ctrl => return false,
+            _ => {}
+        }
+        if matches!(vk, VK_RETURN | VK_ESCAPE) {
+            return true;
+        }
+    }
+    if focus == ext && matches!(vk, VK_RETURN | VK_ESCAPE) {
+        if vk == VK_RETURN {
+            add_exts(&get_text(ext));
+        }
+        set_text(ext, "");
+        filter_changed();
+        return true;
+    }
+    if focus == query {
+        match vk {
+            VK_RETURN => {
+                run_query();
+                return true;
+            }
+            VK_DOWN => {
+                unsafe {
+                    let _ = SetFocus(Some(list));
+                }
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    if ctrl && !alt {
+        match vk {
+            k if (VK_1.0..=VK_4.0).contains(&k.0) => set_layout((k.0 - VK_1.0 + 1) as usize),
+            VK_T => new_tab(active, None),
+            VK_W => {
+                if let Some(t) = app(|a| a.panes[active].cur) {
+                    close_tab(active, t);
+                }
+            }
+            VK_TAB => {
+                if let Some((cur, len)) = app(|a| (a.panes[active].cur, a.panes[active].tabs.len())) {
+                    switch_tab(active, if shift { (cur + len - 1) % len } else { (cur + 1) % len });
+                }
+            }
+            VK_B => toggle_tree(),
+            VK_F if shift => toggle_search(true),
+            VK_L => {
+                if let Some(addr) = app(|a| a.panes[active].addr) {
+                    unsafe {
+                        let _ = SetFocus(Some(addr));
+                    }
+                    send(addr, EM_SETSEL, 0, -1);
+                }
+            }
+            _ => return false,
+        }
+        return true;
+    }
+    let nav = match (alt, vk) {
+        (true, VK_LEFT) => Some(SBSP_NAVIGATEBACK),
+        (true, VK_RIGHT) => Some(SBSP_NAVIGATEFORWARD),
+        (true, VK_UP) => Some(SBSP_PARENT),
+        (false, VK_BACK) if !focus_class_is_edit() && pane_of(focus).is_some() => Some(SBSP_PARENT),
+        _ => None,
+    };
+    if let Some(flag) = nav {
+        navigate(flag);
+        return true;
+    }
+    false
+}
+
+/// Let the focused shell view handle its accelerators (Del, F2, Ctrl+C ...).
+fn shell_translate(msg: &MSG) -> bool {
+    if !(WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message) || focus_class_is_edit() {
+        return false;
+    }
+    let Some(p) = pane_of(unsafe { GetFocus() }) else { return false };
+    let Some(eb) = app(|a| a.panes[p].tabs[a.panes[p].cur].eb.clone()) else { return false };
+    let Ok(view) = (unsafe { eb.GetCurrentView::<IShellView>() }) else { return false };
+    // Raw call: the wrapper maps S_FALSE ("not handled") to Ok too.
+    let hr = unsafe { (Interface::vtable(&view).TranslateAccelerator)(Interface::as_raw(&view), msg) };
+    hr == S_OK
+}
+
+fn bar_at(x: i32, y: i32) -> Option<(Cmd, RECT)> {
+    app(|a| a.bar.iter().find(|(_, r)| contains(r, x, y)).copied()).flatten()
+}
+
+fn hit_at(x: i32, y: i32) -> Option<Drag> {
+    app(|a| {
+        let g = gap();
+        if y < a.area.top || y > a.area.bottom {
+            return None;
+        }
+        if a.show_tree && contains(&a.strip, x, y) {
+            return Some(Drag::Tree);
+        }
+        if a.show_search && (x - (a.area.right + g / 2)).abs() <= g / 2 + s(2) {
+            return Some(Drag::Search);
+        }
+        let (w, h) = (a.area.right - a.area.left, a.area.bottom - a.area.top);
+        a.layout.hit(x - a.area.left, y - a.area.top, w, h, g).map(Drag::Pane)
+    })
+    .flatten()
+}
+
+// ---------- window procedures ----------
+
+extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            // Client area takes the caption's place; side and bottom resize borders stay.
+            WM_NCCALCSIZE if wp.0 != 0 => {
+                let p = lp.0 as *mut NCCALCSIZE_PARAMS;
+                let top = (*p).rgrc[0].top;
+                let r = DefWindowProcW(hwnd, msg, wp, lp);
+                (*p).rgrc[0].top = top;
+                if IsZoomed(hwnd).as_bool() {
+                    // a maximized window hangs past the monitor edge by its frame
+                    let dpi = GetDpiForWindow(hwnd);
+                    (*p).rgrc[0].top += GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                }
+                return r;
+            }
+            WM_NCHITTEST => {
+                let r = DefWindowProcW(hwnd, msg, wp, lp);
+                if r.0 != HTCLIENT as isize {
+                    return r;
+                }
+                let (sx, sy) = lparam_xy(lp);
+                let mut pt = POINT { x: sx, y: sy };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                if !IsZoomed(hwnd).as_bool() && pt.y < s(5) {
+                    let code = if pt.x < s(12) {
+                        HTTOPLEFT
+                    } else if pt.x >= rc.right - s(12) {
+                        HTTOPRIGHT
+                    } else {
+                        HTTOP
+                    };
+                    return LRESULT(code as isize);
+                }
+                if pt.y < title_h() && bar_at(pt.x, pt.y).is_none() {
+                    return LRESULT(HTCAPTION as isize);
+                }
+                return r;
+            }
+            WM_SIZE => {
+                comp::clear(hwnd);
+                close_pop();
+                relayout();
+                place_intro();
+            }
+            WM_MOVE => place_intro(),
+            WM_ACTIVATEAPP if wp.0 == 0 => close_pop(),
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_SETCURSOR if HWND(wp.0 as _) == hwnd => {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(hwnd, &mut pt);
+                if bar_at(pt.x, pt.y).is_some() {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+                let id = match hit_at(pt.x, pt.y) {
+                    Some(Drag::Pane(Hit::Row)) => IDC_SIZENS,
+                    Some(_) => IDC_SIZEWE,
+                    None => return DefWindowProcW(hwnd, msg, wp, lp),
+                };
+                if let Ok(c) = LoadCursorW(None, id) {
+                    SetCursor(Some(c));
+                }
+                return LRESULT(1);
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = lparam_xy(lp);
+                if let Some((c, _)) = bar_at(x, y) {
+                    app(|a| a.pressed = Some(c));
+                    SetCapture(hwnd);
+                    invalidate(hwnd);
+                } else if let Some(d) = hit_at(x, y) {
+                    app(|a| a.drag = Some(d));
+                    SetCapture(hwnd);
+                }
+            }
+            WM_LBUTTONDBLCLK => {
+                let (x, y) = lparam_xy(lp);
+                if let Some(Drag::Pane(_)) = hit_at(x, y) {
+                    app(|a| a.layout = Layout::new(a.layout.n));
+                    relayout();
+                }
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_xy(lp);
+                let moved = app(|a| {
+                    let (min, g) = (s(120), gap());
+                    let (aw, ah) = (a.area.right - a.area.left, a.area.bottom - a.area.top);
+                    match a.drag? {
+                        Drag::Pane(h) => a.layout.drag(h, x - a.area.left, y - a.area.top, aw, ah, g),
+                        Drag::Tree => a.tree_w = (x - s(4) - g / 2).clamp(min, (a.area.right - s(200)).max(min)),
+                        Drag::Search => {
+                            let mut rc = RECT::default();
+                            let _ = GetClientRect(a.main, &mut rc);
+                            a.search_w = (rc.right - s(4) - x - g / 2).clamp(min, (rc.right - a.area.left - s(200)).max(min));
+                        }
+                    }
+                    Some(())
+                })
+                .flatten();
+                if moved.is_some() {
+                    relayout();
+                } else {
+                    let h = bar_at(x, y).map(|b| b.0);
+                    if app(|a| std::mem::replace(&mut a.hover, h) != h) == Some(true) {
+                        invalidate(hwnd);
+                    }
+                    track_leave(hwnd);
+                }
+            }
+            WM_MOUSELEAVE => {
+                if app(|a| a.hover.take().is_some()) == Some(true) {
+                    invalidate(hwnd);
+                }
+            }
+            WM_LBUTTONUP => {
+                let pressed = app(|a| {
+                    a.drag = None;
+                    a.pressed.take()
+                })
+                .flatten();
+                let _ = ReleaseCapture();
+                if let Some(c) = pressed {
+                    invalidate(hwnd);
+                    let (x, y) = lparam_xy(lp);
+                    if let Some((h, r)) = bar_at(x, y) {
+                        if h == c {
+                            run_cmd(c, screen_pt(hwnd, r.left, r.bottom));
+                        }
+                    }
+                }
+            }
+            WM_CAPTURECHANGED => {
+                app(|a| {
+                    a.drag = None;
+                    a.pressed = None;
+                });
+            }
+            WM_PAINT => buffered(hwnd, paint_main),
+            WM_APP_NAV => {
+                refresh_labels();
+                try_pending_select();
+                rerun_scoped();
+            }
+            // a drive was mounted or removed (mapped network drives and cloud drives included)
+            WM_DEVICECHANGE if matches!(wp.0, 0x8000 | 0x8004) => {
+                SetTimer(Some(hwnd), TIMER_DRIVES, 2000, None);
+            }
+            WM_TIMER if wp.0 == TIMER_DRIVES => {
+                let _ = KillTimer(Some(hwnd), TIMER_DRIVES);
+                check_drives();
+                let set = SET.with_borrow_mut(|s| {
+                    if s.page == 1 {
+                        s.drives = extra_drives();
+                    }
+                    s.hwnd
+                });
+                if !set.is_invalid() {
+                    invalidate(set);
+                }
+            }
+            WM_TIMER if wp.0 == TIMER_INDEX => check_indexing(),
+            WM_TIMER if wp.0 == TIMER_ANIM => {
+                let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                comp::clear(hwnd);
+            }
+            WM_TIMER if wp.0 == TIMER_PILL => pill_tick(hwnd),
+            WM_TIMER if wp.0 == TIMER_SPIN => {
+                if let Some(Some((btn, host, shown))) = app(|a| {
+                    a.spin = a.spin.wrapping_add(1);
+                    Some((a.bar.iter().find(|b| b.0 == Cmd::Search)?.1, a.search.host, a.show_search))
+                }) {
+                    let _ = InvalidateRect(Some(hwnd), Some(&btn), false);
+                    if shown {
+                        invalidate(host);
+                    }
+                }
+            }
+            WM_TIMER if wp.0 == TIMER_SELECT => {
+                let _ = KillTimer(Some(hwnd), TIMER_SELECT);
+                try_pending_select();
+            }
+            WM_APP_TREE => {
+                // Only follow selections the user made in the tree, not ones set while it loads.
+                let item = TREE_SEL.with_borrow_mut(Option::take);
+                let tree_focus = app(|a| IsChild(a.tree_host, GetFocus()).as_bool()).unwrap_or(false);
+                if let (Some(item), true, Some((_, eb))) = (item, tree_focus, active_eb()) {
+                    if let Ok(pidl) = SHGetIDListFromObject(&item) {
+                        let _ = eb.BrowseToIDList(pidl, SBSP_ABSOLUTE);
+                        CoTaskMemFree(Some(pidl as _));
+                    }
+                }
+            }
+            WM_DPICHANGED => {
+                DPI.set((wp.0 & 0xffff) as i32);
+                refresh_fonts();
+                set_logo(hwnd);
+                let r = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER);
+            }
+            WM_CLOSE | WM_ENDSESSION => {
+                if let Some(snap) = snapshot() {
+                    let _ = session::save(&snap);
+                }
+                if msg == WM_CLOSE {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            WM_DESTROY => {
+                if let Some(a) = APP.take() {
+                    if a.ev_started {
+                        stop_everything(Ev::Local);
+                    }
+                    // shortcut: a network scan still running is ended with explite (some NAS shares stall
+                    // Everything's scan, which would leave it running for good); its index is rebuilt next time.
+                    end_net(500);
+                    let _ = a.tree.TreeUnadvise(a.tree_cookie);
+                    let _ = a.tree.RemoveAllRoots();
+                    for p in a.panes {
+                        p.tabs.into_iter().for_each(destroy_tab);
+                    }
+                }
+                PostQuitMessage(0);
+            }
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+        LRESULT(0)
+    }
+}
+
+fn ctl_color(wp: WPARAM, fg: u32, bg: u32, brush: HBRUSH) -> LRESULT {
+    let dc = HDC(wp.0 as _);
+    unsafe {
+        SetTextColor(dc, cr(fg));
+        SetBkColor(dc, cr(bg));
+    }
+    LRESULT(brush.0 as isize)
+}
+
+extern "system" fn pane_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let pane = || app(|a| a.panes.iter().position(|p| p.host == hwnd)).flatten();
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                buffered(hwnd, |dc, rc| paint_pane(dc, rc, hwnd));
+                return LRESULT(0);
+            }
+            WM_CTLCOLOREDIT => {
+                let t = theme();
+                return ctl_color(wp, t.fg, t.input, BRUSHES.get().0);
+            }
+            // the address box border follows focus
+            WM_COMMAND if matches!((wp.0 >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) => invalidate(hwnd),
+            WM_LBUTTONUP | WM_CAPTURECHANGED if app(|a| a.tab_drag.take().is_some()) == Some(true) => {
+                if msg == WM_LBUTTONUP {
+                    let _ = ReleaseCapture();
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                if let Some(p) = pane() {
+                    match (msg, tab_hit(p, x, y)) {
+                        (WM_LBUTTONDOWN, Some(TabHit::Tab(t))) => {
+                            switch_tab(p, t);
+                            app(|a| a.tab_drag = Some((p, t, x, false)));
+                            SetCapture(hwnd);
+                        }
+                        (WM_LBUTTONDOWN | WM_LBUTTONDBLCLK, Some(TabHit::Plus)) => new_tab(p, None),
+                        (WM_LBUTTONDBLCLK, Some(TabHit::Tab(t))) => start_rename(p, t),
+                        (WM_LBUTTONDBLCLK, Some(TabHit::Strip)) => new_tab(p, None),
+                        (WM_MBUTTONUP, Some(TabHit::Tab(t))) => close_tab(p, t),
+                        (WM_RBUTTONUP, Some(TabHit::Tab(t))) => tab_menu(p, t, screen_pt(hwnd, x, y)),
+                        // the button-down already made this pane active
+                        (WM_LBUTTONUP, Some(TabHit::Btn(c, r))) => run_cmd(c, screen_pt(hwnd, r.left, r.bottom)),
+                        _ => {}
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE if app(|a| a.tab_drag.is_some()) == Some(true) => {
+                drag_tab(hwnd, lparam_xy(lp).0);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_xy(lp);
+                if let Some(p) = pane() {
+                    let h = tab_hit(p, x, y).filter(|h| *h != TabHit::Strip);
+                    if app(|a| std::mem::replace(&mut a.panes[p].hover, h) != h) == Some(true) {
+                        invalidate(hwnd);
+                    }
+                    track_leave(hwnd);
+                }
+            }
+            WM_MOUSELEAVE => {
+                if let Some(p) = pane() {
+                    if app(|a| a.panes[p].hover.take().is_some()) == Some(true) {
+                        invalidate(hwnd);
+                    }
+                }
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                buffered(hwnd, paint_search);
+                return LRESULT(0);
+            }
+            WM_CTLCOLOREDIT => {
+                let t = theme();
+                return ctl_color(wp, t.fg, t.input, BRUSHES.get().0);
+            }
+            WM_CTLCOLORSTATIC => {
+                let t = theme();
+                return ctl_color(wp, t.dim(), t.side, BRUSHES.get().1);
+            }
+            WM_DRAWITEM => {
+                let d = &*(lp.0 as *const DRAWITEMSTRUCT);
+                let t = theme();
+                let down = d.itemState.0 & ODS_SELECTED.0 != 0;
+                fill(d.hDC, d.rcItem, if down { theme::mix(t.accent, 0x000000, 0.2) } else { t.accent });
+                text(d.hDC, d.rcItem, &get_text(d.hwndItem), t.on_accent(), FONT.get(), DT_CENTER);
+                return LRESULT(1);
+            }
+            WM_COMMAND => match ((wp.0 & 0xffff) as u16, (wp.0 >> 16) as u32) {
+                (ID_OPEN, _) => open_menu(),
+                (_, EN_CHANGE) => {
+                    app(|a| a.ev_wait = 0);
+                    SetTimer(Some(hwnd), TIMER_QUERY, 150, None);
+                }
+                _ => {}
+            },
+            WM_TIMER if wp.0 == TIMER_QUERY => {
+                let _ = KillTimer(Some(hwnd), TIMER_QUERY);
+                run_query();
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_xy(lp);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let h = chip_at(rc.right, x, y);
+                if CHIP_HOVER.replace(h) != h {
+                    invalidate(hwnd);
+                }
+                track_leave(hwnd);
+            }
+            WM_MOUSELEAVE => {
+                if CHIP_HOVER.take().is_some() {
+                    invalidate(hwnd);
+                }
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                if let Some(c) = chip_at(rc.right, x, y) {
+                    click_chip(c, hwnd, rc.right);
+                }
+            }
+            WM_COPYDATA => {
+                let cds = &*(lp.0 as *const COPYDATASTRUCT);
+                let src = [EVERYTHING_REPLY, EVERYTHING_REPLY_NET].iter().position(|m| cds.dwData == *m as usize);
+                if let (Some(src), false) = (src, cds.lpData.is_null()) {
+                    let buf = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+                    match everything::parse_reply(buf) {
+                        Some(items) => show_results(src, items),
+                        None => {
+                            if let Some(st) = app(|a| a.search.status) {
+                                set_text(st, tr(T::ReadFail));
+                            }
+                        }
+                    }
+                    return LRESULT(1);
+                }
+            }
+            WM_NOTIFY => {
+                let hdr = &*(lp.0 as *const NMHDR);
+                if hdr.code == LVN_ITEMACTIVATE {
+                    if let (Some(it), Some(p)) = (selected_result(), app(|a| a.active)) {
+                        open_result(p, &it);
+                    }
+                }
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if msg == WM_TIMER || msg == WM_DESTROY {
+            thaw(hwnd, msg == WM_TIMER);
+        }
+        if msg == WM_ERASEBKGND {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            fill(HDC(wp.0 as _), rc, theme().bg);
+            return LRESULT(1);
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+// ---------- startup ----------
+
+fn default_session() -> Session {
+    let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
+    let pane = |p: &str| PaneS { cur: 0, tabs: vec![TabS { path: p.into(), name: None }] };
+    Session {
+        window: None,
+        n: 2,
+        cols: vec![],
+        row: 0.5,
+        tree: (true, 240),
+        search: (false, 320),
+        active: 0,
+        theme: String::new(),
+        lang: String::new(),
+        net: true,
+        filter: (false, vec![], vec![]),
+        intro: false,
+        motion: true,
+        opts: [false; 4],
+        panes: vec![pane(&home), pane("D:\\"), pane("\\\\wsl.localhost"), pane(THIS_PC)],
+    }
+}
+
+/// Command-line folders win over the saved session; each opens in its own pane.
+fn start_session() -> Session {
+    let args: Vec<String> = std::env::args().skip(1).take(MAX_PANES).collect();
+    let mut s = session::load().unwrap_or_else(default_session);
+    if !args.is_empty() {
+        s.n = args.len().max(2);
+        s.cols.clear();
+        for (i, a) in args.iter().enumerate() {
+            let pane = PaneS { cur: 0, tabs: vec![TabS { path: a.clone(), name: None }] };
+            if i < s.panes.len() {
+                s.panes[i] = pane;
+            } else {
+                s.panes.push(pane);
+            }
+        }
+    }
+    let defaults = default_session().panes;
+    s.panes.extend(defaults.into_iter().skip(s.panes.len()));
+    s.panes.truncate(MAX_PANES);
+    s
+}
+
+fn register(name: PCWSTR, proc: WNDPROC, style: WNDCLASS_STYLES) {
+    unsafe {
+        RegisterClassW(&WNDCLASSW {
+            style,
+            lpfnWndProc: proc,
+            hInstance: inst(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: name,
+            ..Default::default()
+        });
+    }
+}
+
+fn main() -> Result<()> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        OleInitialize(None)?; // shell views need OLE for drag and drop
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_BAR_CLASSES,
+        };
+        let _ = InitCommonControlsEx(&icc);
+
+        register(w!("ExpliteMain"), Some(main_proc), CS_DBLCLKS);
+        register(w!("ExplitePane"), Some(pane_proc), CS_DBLCLKS);
+        register(w!("ExpliteView"), Some(view_proc), WNDCLASS_STYLES(0));
+        register(w!("ExpliteSearch"), Some(search_proc), WNDCLASS_STYLES(0));
+        register(w!("ExpliteSettings"), Some(settings_proc), WNDCLASS_STYLES(0));
+        register(w!("ExpliteIntro"), Some(intro_proc), WNDCLASS_STYLES(0));
+        register(w!("ExpliteDim"), Some(dim_proc), WNDCLASS_STYLES(0));
+        register(w!("ExpliteFilterPop"), Some(pop_proc), WNDCLASS_STYLES(0));
+        register(w!("ExpliteFx"), Some(fx_proc), WNDCLASS_STYLES(0));
+
+        let ses = start_session();
+        THEME.set(theme::by_name(&ses.theme));
+        // first run: the Windows display language
+        LANG.set(i18n::from_code(&ses.lang).unwrap_or_else(|| i18n::from_langid(GetUserDefaultUILanguage())));
+        EV_NET.set(ses.net);
+        MOTION.set(ses.motion);
+        // keys end up in the Everything query, so only well-formed extensions are kept
+        let keep = |v: &Vec<String>| v.iter().filter_map(|k| clean_ext(k)).collect::<Vec<_>>();
+        let [case, word, regex, here] = ses.opts;
+        let opts = everything::Opts { case, word, regex, here };
+        FILTER.set(Filter { folder: ses.filter.0, on: keep(&ses.filter.1), custom: keep(&ses.filter.2), opts });
+        set_app_dark(theme().dark);
+        let main = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("ExpliteMain"),
+            w!("explite"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1500,
+            900,
+            None,
+            None,
+            Some(inst()),
+            None,
+        )?;
+        DPI.set(GetDpiForWindow(main).max(96) as i32);
+        make_fonts();
+
+        let tip = create_tips(main);
+        let (tree_host, tree, tree_hwnd, tree_tv, tree_cookie) = create_tree(main)?;
+        let search = create_search(main);
+        let mut panes = Vec::new();
+        for p in &ses.panes {
+            panes.push(create_pane(main, tip, &p.tabs, p.cur)?);
+        }
+
+        APP.set(Some(App {
+            main,
+            tip,
+            tree_host,
+            tree,
+            tree_hwnd,
+            tree_tv,
+            tree_cookie,
+            search,
+            panes,
+            layout: Layout::from_parts(ses.n, &ses.cols, ses.row),
+            active: ses.active.min(ses.n - 1),
+            show_tree: ses.tree.0,
+            tree_w: ses.tree.1.max(s(120)),
+            show_search: ses.search.0,
+            search_w: ses.search.1.max(s(120)),
+            tree_rc: RECT::default(),
+            search_rc: RECT::default(),
+            pill: (0, std::time::Instant::now()),
+            drag: None,
+            rects: vec![],
+            area: RECT::default(),
+            strip: RECT::default(),
+            bar: vec![],
+            hover: None,
+            pressed: None,
+            rename: None,
+            tab_drag: None,
+            pending_select: None,
+            ev_started: false,
+            ev_wait: 0,
+            net_pending: false,
+            indexing: false,
+            spin: 0,
+        }));
+        apply_theme(THEME.get());
+
+        let mut show_cmd = SW_SHOWDEFAULT;
+        if let Some((x, y, w, h, max)) = ses.window {
+            let wp = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                showCmd: SW_HIDE.0 as u32,
+                rcNormalPosition: RECT { left: x, top: y, right: x + w, bottom: y + h },
+                ..Default::default()
+            };
+            let _ = SetWindowPlacement(main, &wp);
+            show_cmd = if max { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL };
+        }
+        // re-run WM_NCCALCSIZE so the custom title bar takes effect
+        let _ = SetWindowPos(main, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        relayout();
+        refresh_labels();
+        // a launcher that asked for "show without activating" keeps the focus
+        let mut si = STARTUPINFOW::default();
+        GetStartupInfoW(&mut si);
+        if si.dwFlags.contains(STARTF_USESHOWWINDOW) && si.wShowWindow == SW_SHOWNOACTIVATE.0 as u16 {
+            show_cmd = SW_SHOWNOACTIVATE;
+        }
+        let _ = ShowWindow(main, show_cmd);
+        SetTimer(Some(main), TIMER_INDEX, 1000, None);
+        INTRO_SEEN.set(ses.intro);
+        if !ses.intro {
+            open_intro(show_cmd != SW_SHOWNOACTIVATE);
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            match msg.message {
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => {
+                    if msg.hwnd != POP.get() {
+                        close_pop();
+                    }
+                    if let Some((_, _, edit)) = app(|a| a.rename).flatten() {
+                        if msg.hwnd != edit {
+                            commit_rename(true);
+                        }
+                    }
+                    if let Some(p) = pane_of(msg.hwnd) {
+                        set_active(p);
+                    }
+                }
+                WM_KEYDOWN => {
+                    if let Some(p) = pane_of(GetFocus()) {
+                        set_active(p);
+                    }
+                }
+                _ => {}
+            }
+            if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) && handle_key(&msg) {
+                continue;
+            }
+            if shell_translate(&msg) {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        comp::shutdown();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_extensions_are_cleaned() {
+        assert_eq!(clean_ext(" *.DWG ").as_deref(), Some("dwg"));
+        assert_eq!(clean_ext(".x_t").as_deref(), Some("x_t"));
+        assert_eq!(clean_ext("a|b"), None);
+        assert_eq!(clean_ext("<x>"), None);
+        assert_eq!(clean_ext(""), None);
+    }
+
+    #[test]
+    fn office_label_expands_to_its_formats() {
+        let f = Filter {
+            folder: false,
+            on: vec!["docx".into(), "dwg".into(), "doc".into()],
+            custom: vec!["dwg".into()],
+            ..Default::default()
+        };
+        assert_eq!(f.exts(), ["docx", "doc", "dwg"]);
+    }
+}

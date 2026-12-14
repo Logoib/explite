@@ -1,0 +1,204 @@
+//! Screen text in each supported language. The shell's own parts (folder views, context menus,
+//! the tree) follow the Windows display language by themselves.
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Lang {
+    Ko,
+    En,
+    Ja,
+    ZhHans,
+    ZhHant,
+    Fr,
+    De,
+    Es,
+    It,
+}
+
+/// (language, session code, name in that language), in settings order.
+pub const LANGS: [(Lang, &str, &str); 9] = [
+    (Lang::Ko, "ko", "한국어"),
+    (Lang::En, "en", "English"),
+    (Lang::Ja, "ja", "日本語"),
+    (Lang::ZhHans, "zh-Hans", "简体中文"),
+    (Lang::ZhHant, "zh-Hant", "繁體中文"),
+    (Lang::Fr, "fr", "Français"),
+    (Lang::De, "de", "Deutsch"),
+    (Lang::Es, "es", "Español"),
+    (Lang::It, "it", "Italiano"),
+];
+
+pub fn from_code(code: &str) -> Option<Lang> {
+    LANGS.iter().find(|l| l.1 == code).map(|l| l.0)
+}
+
+pub fn code(l: Lang) -> &'static str {
+    LANGS.iter().find(|x| x.0 == l).map_or("en", |x| x.1)
+}
+
+/// The language for a Windows LANGID (primary id in the low 10 bits, sublanguage above); English otherwise.
+pub fn from_langid(id: u16) -> Lang {
+    match (id & 0x3ff, id >> 10) {
+        (0x12, _) => Lang::Ko,
+        (0x11, _) => Lang::Ja,
+        // Taiwan, Hong Kong, Macao write traditional characters
+        (0x04, 1 | 3 | 5) => Lang::ZhHant,
+        (0x04, _) => Lang::ZhHans,
+        (0x0c, _) => Lang::Fr,
+        (0x07, _) => Lang::De,
+        (0x0a, _) => Lang::Es,
+        (0x10, _) => Lang::It,
+        _ => Lang::En,
+    }
+}
+
+pub fn get(l: Lang, t: T) -> &'static str {
+    TABLE[t as usize][l as usize]
+}
+
+macro_rules! table {
+    ($($key:ident => [$($s:expr),* $(,)?]),* $(,)?) => {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        pub enum T { $($key),* }
+        const TABLE: &[[&str; 9]] = &[$([$($s),*]),*];
+    };
+}
+
+// Columns: ko, en, ja, zh-Hans, zh-Hant, fr, de, es, it. `{n}` and `{name}` are filled in by the caller.
+table! {
+    TipBack => ["뒤로 (Alt+←)", "Back (Alt+←)", "戻る (Alt+←)", "后退 (Alt+←)", "上一頁 (Alt+←)", "Précédent (Alt+←)", "Zurück (Alt+←)", "Atrás (Alt+←)", "Indietro (Alt+←)"],
+    TipForward => ["앞으로 (Alt+→)", "Forward (Alt+→)", "進む (Alt+→)", "前进 (Alt+→)", "下一頁 (Alt+→)", "Suivant (Alt+→)", "Vorwärts (Alt+→)", "Adelante (Alt+→)", "Avanti (Alt+→)"],
+    TipUp => ["상위 폴더 (Alt+↑)", "Up one folder (Alt+↑)", "上のフォルダー (Alt+↑)", "上一级文件夹 (Alt+↑)", "上一層資料夾 (Alt+↑)", "Dossier parent (Alt+↑)", "Übergeordneter Ordner (Alt+↑)", "Carpeta superior (Alt+↑)", "Cartella superiore (Alt+↑)"],
+    TipNewFolder => ["새 폴더", "New folder", "新しいフォルダー", "新建文件夹", "新增資料夾", "Nouveau dossier", "Neuer Ordner", "Nueva carpeta", "Nuova cartella"],
+    TipView => ["보기 형식", "View", "表示形式", "视图", "檢視", "Affichage", "Ansicht", "Vista", "Visualizza"],
+    TipRefresh => ["새로 고침", "Refresh", "最新の情報に更新", "刷新", "重新整理", "Actualiser", "Aktualisieren", "Actualizar", "Aggiorna"],
+    TipSplit => ["{n}분할 (Ctrl+{n})", "{n}-pane layout (Ctrl+{n})", "{n} 分割 (Ctrl+{n})", "{n} 分屏 (Ctrl+{n})", "{n} 分割 (Ctrl+{n})", "Disposition à {n} volet(s) (Ctrl+{n})", "Layout mit {n} Bereich(en) (Strg+{n})", "Diseño de {n} panel(es) (Ctrl+{n})", "Layout a {n} riquadri (Ctrl+{n})"],
+    TipSearch => ["파일 검색 (Ctrl+Shift+F)", "File search (Ctrl+Shift+F)", "ファイル検索 (Ctrl+Shift+F)", "文件搜索 (Ctrl+Shift+F)", "檔案搜尋 (Ctrl+Shift+F)", "Recherche de fichiers (Ctrl+Maj+F)", "Dateisuche (Strg+Umschalt+F)", "Búsqueda de archivos (Ctrl+Mayús+F)", "Ricerca file (Ctrl+Maiusc+F)"],
+    TipSettings => ["설정 (색상 테마 · 파일 검색 · 언어)", "Settings (theme · file search · language)", "設定 (テーマ・ファイル検索・言語)", "设置（主题 · 文件搜索 · 语言）", "設定（佈景主題 · 檔案搜尋 · 語言）", "Paramètres (thème · recherche · langue)", "Einstellungen (Farbschema · Dateisuche · Sprache)", "Configuración (tema · búsqueda · idioma)", "Impostazioni (tema · ricerca · lingua)"],
+    TipMin => ["최소화", "Minimize", "最小化", "最小化", "最小化", "Réduire", "Minimieren", "Minimizar", "Riduci a icona"],
+    TipMax => ["최대화 / 이전 크기", "Maximize / Restore", "最大化 / 元のサイズに戻す", "最大化 / 还原", "最大化 / 還原", "Agrandir / Restaurer", "Maximieren / Wiederherstellen", "Maximizar / Restaurar", "Ingrandisci / Ripristina"],
+    TipClose => ["닫기", "Close", "閉じる", "关闭", "關閉", "Fermer", "Schließen", "Cerrar", "Chiudi"],
+    TipTree => ["폴더 트리 (Ctrl+B)", "Folder tree (Ctrl+B)", "フォルダー ツリー (Ctrl+B)", "文件夹树 (Ctrl+B)", "資料夾樹 (Ctrl+B)", "Arborescence (Ctrl+B)", "Ordnerbaum (Strg+B)", "Árbol de carpetas (Ctrl+B)", "Albero cartelle (Ctrl+B)"],
+    TipHelp => ["기능 둘러보기", "Feature tour", "機能ツアー", "功能导览", "功能導覽", "Visite guidée", "Funktionstour", "Recorrido guiado", "Tour guidato"],
+
+    CueSearch => ["파일 검색", "Search files", "ファイルを検索", "搜索文件", "搜尋檔案", "Rechercher des fichiers", "Dateien suchen", "Buscar archivos", "Cerca file"],
+    CueHere => ["지금 칸의 폴더 안에서 검색", "Search in this pane's folder", "このペインのフォルダー内を検索", "在此窗格的文件夹中搜索", "在此窗格的資料夾中搜尋", "Rechercher dans le dossier de ce volet", "Im Ordner dieses Bereichs suchen", "Buscar en la carpeta de este panel", "Cerca nella cartella di questo riquadro"],
+    CueExt => ["+ 확장자", "+ extension", "+ 拡張子", "+ 扩展名", "+ 副檔名", "+ extension", "+ Endung", "+ extensión", "+ estensione"],
+    OptAll => ["PC 전역", "Whole PC", "PC 全体", "整台电脑", "整台電腦", "Tout le PC", "Ganzer PC", "Todo el PC", "Tutto il PC"],
+    OptHere => ["이 폴더", "This folder", "このフォルダー", "此文件夹", "此資料夾", "Ce dossier", "Dieser Ordner", "Esta carpeta", "Questa cartella"],
+    ChipFolder => ["폴더", "Folders", "フォルダー", "文件夹", "資料夾", "Dossiers", "Ordner", "Carpetas", "Cartelle"],
+    ChipDev => ["</> 개발", "</> Dev", "</> 開発", "</> 开发", "</> 開發", "</> Dev", "</> Entwicklung", "</> Desarrollo", "</> Sviluppo"],
+    DevTitle => ["개발용 확장자", "Developer extensions", "開発用の拡張子", "开发用扩展名", "開發用副檔名", "Extensions de développement", "Entwickler-Endungen", "Extensiones de desarrollo", "Estensioni per sviluppatori"],
+    ClearAll => ["모두 해제", "Clear all", "すべて解除", "全部取消", "全部取消", "Tout effacer", "Alle aufheben", "Borrar todo", "Deseleziona tutto"],
+    OpenBtn => ["파일 위치 폴더 열기…", "Open file location…", "ファイルの場所を開く…", "打开文件所在位置…", "開啟檔案位置…", "Ouvrir l'emplacement…", "Dateispeicherort öffnen…", "Abrir ubicación…", "Apri percorso file…"],
+    PaneN => ["{n}번 칸 · {name}", "Pane {n} · {name}", "ペイン {n} · {name}", "窗格 {n} · {name}", "窗格 {n} · {name}", "Volet {n} · {name}", "Bereich {n} · {name}", "Panel {n} · {name}", "Riquadro {n} · {name}"],
+    PickFirst => ["결과를 먼저 고르세요", "Select a result first", "先に結果を選んでください", "请先选择一个结果", "請先選擇一個結果", "Sélectionnez d'abord un résultat", "Zuerst ein Ergebnis auswählen", "Primero seleccione un resultado", "Seleziona prima un risultato"],
+    Count => ["{n}개", "{n} found", "{n} 件", "{n} 项", "{n} 項", "{n} trouvé(s)", "{n} gefunden", "{n} encontrados", "{n} trovati"],
+    InFolder => [" · {name} 안", " · in {name}", " · {name} 内", " · {name} 内", " · {name} 內", " · dans {name}", " · in {name}", " · en {name}", " · in {name}"],
+    AllNotFolder => [" · 전체 (칸이 폴더 아님)", " · everywhere (pane is not a folder)", " · 全体 (ペインがフォルダーではない)", " · 全部（窗格不是文件夹）", " · 全部（窗格不是資料夾）", " · partout (le volet n'est pas un dossier)", " · überall (Bereich ist kein Ordner)", " · en todo (el panel no es una carpeta)", " · ovunque (il riquadro non è una cartella)"],
+    NetWaiting => [" · 네트워크 드라이브 결과 기다리는 중", " · waiting for network drives", " · ネットワーク ドライブの結果を待機中", " · 正在等待网络驱动器结果", " · 正在等待網路磁碟機結果", " · en attente des lecteurs réseau", " · warte auf Netzlaufwerke", " · esperando unidades de red", " · in attesa delle unità di rete"],
+    Indexing => ["네트워크 드라이브 색인 중", "Indexing network drives", "ネットワーク ドライブをインデックス中", "正在为网络驱动器编制索引", "正在為網路磁碟機建立索引", "Indexation des lecteurs réseau", "Netzlaufwerke werden indiziert", "Indexando unidades de red", "Indicizzazione unità di rete"],
+    EngineMissing => ["검색 엔진을 준비하지 못했습니다 (%LOCALAPPDATA%\\explite에 쓸 수 없음)", "Could not set up the search engine (cannot write to %LOCALAPPDATA%\\explite)", "検索エンジンを準備できません (%LOCALAPPDATA%\\explite に書き込めません)", "无法准备搜索引擎（无法写入 %LOCALAPPDATA%\\explite）", "無法準備搜尋引擎（無法寫入 %LOCALAPPDATA%\\explite）", "Impossible de préparer le moteur de recherche (écriture impossible dans %LOCALAPPDATA%\\explite)", "Suchmodul nicht bereit (kein Schreibzugriff auf %LOCALAPPDATA%\\explite)", "No se pudo preparar el motor de búsqueda (no se puede escribir en %LOCALAPPDATA%\\explite)", "Impossibile preparare il motore di ricerca (scrittura non consentita in %LOCALAPPDATA%\\explite)"],
+    EngineStarting => ["검색 색인 준비 중… (처음 한 번은 10~20초)", "Preparing the search index… (10–20 s the first time)", "検索インデックスを準備中… (初回は 10～20 秒)", "正在准备搜索索引…（首次需 10～20 秒）", "正在準備搜尋索引…（第一次需 10～20 秒）", "Préparation de l'index… (10 à 20 s la première fois)", "Suchindex wird vorbereitet… (beim ersten Mal 10–20 s)", "Preparando el índice… (10–20 s la primera vez)", "Preparazione dell'indice… (10–20 s la prima volta)"],
+    EngineNotStarted => ["검색 엔진이 시작되지 않았습니다", "The search engine did not start", "検索エンジンが起動しませんでした", "搜索引擎未启动", "搜尋引擎未啟動", "Le moteur de recherche n'a pas démarré", "Das Suchmodul wurde nicht gestartet", "El motor de búsqueda no se inició", "Il motore di ricerca non si è avviato"],
+    EngineNoRequest => ["검색 엔진이 요청을 받지 않았습니다", "The search engine did not take the request", "検索エンジンが要求を受け付けませんでした", "搜索引擎未接受请求", "搜尋引擎未接受要求", "Le moteur de recherche n'a pas accepté la requête", "Das Suchmodul hat die Anfrage nicht angenommen", "El motor de búsqueda no aceptó la solicitud", "Il motore di ricerca non ha accettato la richiesta"],
+    ReadFail => ["검색 결과를 읽지 못했습니다", "Could not read the search results", "検索結果を読み取れませんでした", "无法读取搜索结果", "無法讀取搜尋結果", "Impossible de lire les résultats", "Suchergebnisse konnten nicht gelesen werden", "No se pudieron leer los resultados", "Impossibile leggere i risultati"],
+    NetDrive => ["네트워크 드라이브", "Network drive", "ネットワーク ドライブ", "网络驱动器", "網路磁碟機", "Lecteur réseau", "Netzlaufwerk", "Unidad de red", "Unità di rete"],
+
+    TabNew => ["새 탭\tCtrl+T", "New tab\tCtrl+T", "新しいタブ\tCtrl+T", "新建标签页\tCtrl+T", "新增索引標籤\tCtrl+T", "Nouvel onglet\tCtrl+T", "Neuer Tab\tStrg+T", "Nueva pestaña\tCtrl+T", "Nuova scheda\tCtrl+T"],
+    TabDup => ["탭 복제", "Duplicate tab", "タブを複製", "复制标签页", "複製索引標籤", "Dupliquer l'onglet", "Tab duplizieren", "Duplicar pestaña", "Duplica scheda"],
+    TabRename => ["탭 이름 바꾸기\t더블클릭", "Rename tab\tDouble-click", "タブ名を変更\tダブルクリック", "重命名标签页\t双击", "重新命名索引標籤\t按兩下", "Renommer l'onglet\tDouble-clic", "Tab umbenennen\tDoppelklick", "Cambiar nombre\tDoble clic", "Rinomina scheda\tDoppio clic"],
+    TabResetName => ["이름 초기화", "Reset name", "名前をリセット", "恢复名称", "重設名稱", "Réinitialiser le nom", "Namen zurücksetzen", "Restablecer nombre", "Ripristina nome"],
+    TabClose => ["탭 닫기\tCtrl+W", "Close tab\tCtrl+W", "タブを閉じる\tCtrl+W", "关闭标签页\tCtrl+W", "關閉索引標籤\tCtrl+W", "Fermer l'onglet\tCtrl+W", "Tab schließen\tStrg+W", "Cerrar pestaña\tCtrl+W", "Chiudi scheda\tCtrl+W"],
+
+    ViewXL => ["아주 큰 아이콘", "Extra large icons", "特大アイコン", "超大图标", "超大圖示", "Très grandes icônes", "Extra große Symbole", "Iconos muy grandes", "Icone molto grandi"],
+    ViewL => ["큰 아이콘", "Large icons", "大アイコン", "大图标", "大圖示", "Grandes icônes", "Große Symbole", "Iconos grandes", "Icone grandi"],
+    ViewM => ["보통 아이콘", "Medium icons", "中アイコン", "中等图标", "中圖示", "Icônes moyennes", "Mittelgroße Symbole", "Iconos medianos", "Icone medie"],
+    ViewS => ["작은 아이콘", "Small icons", "小アイコン", "小图标", "小圖示", "Petites icônes", "Kleine Symbole", "Iconos pequeños", "Icone piccole"],
+    ViewList => ["목록", "List", "一覧", "列表", "清單", "Liste", "Liste", "Lista", "Elenco"],
+    ViewDetails => ["자세히", "Details", "詳細", "详细信息", "詳細資料", "Détails", "Details", "Detalles", "Dettagli"],
+    ViewTiles => ["타일", "Tiles", "並べて表示", "平铺", "並排", "Mosaïques", "Kacheln", "Mosaicos", "Riquadri"],
+    ViewContent => ["내용", "Content", "コンテンツ", "内容", "內容", "Contenu", "Inhalt", "Contenido", "Contenuto"],
+
+    SettingsTitle => ["explite 설정", "explite settings", "explite の設定", "explite 设置", "explite 設定", "Paramètres d'explite", "explite-Einstellungen", "Configuración de explite", "Impostazioni di explite"],
+    PageTheme => ["색상 테마", "Color theme", "テーマ", "颜色主题", "色彩主題", "Thème", "Farbschema", "Tema de color", "Tema colori"],
+    PageSearch => ["파일 검색 설정", "File search", "ファイル検索", "文件搜索", "檔案搜尋", "Recherche de fichiers", "Dateisuche", "Búsqueda de archivos", "Ricerca file"],
+    PageLang => ["언어", "Language", "言語", "语言", "語言", "Langue", "Sprache", "Idioma", "Lingua"],
+    PagePerf => ["성능", "Performance", "パフォーマンス", "性能", "效能", "Performances", "Leistung", "Rendimiento", "Prestazioni"],
+    Motion => ["애니메이션", "Animations", "アニメーション", "动画", "動畫", "Animations", "Animationen", "Animaciones", "Animazioni"],
+    MotionNote => ["저사양 PC이거나 가볍게 쓰고 싶으시면 애니메이션 옵션을 꺼 주세요.", "On a low-end PC, or for a lighter feel, turn Animations off.", "低スペックの PC や軽く使いたい場合は、アニメーションをオフにしてください。", "如果电脑配置较低或希望更轻快，请关闭动画。", "如果電腦規格較低或想要更輕快，請關閉動畫。", "Sur un PC peu puissant, ou pour plus de légèreté, désactivez les animations.", "Auf einem schwachen PC oder für ein leichteres Gefühl Animationen ausschalten.", "En un PC poco potente, o para un uso más ligero, desactiva las animaciones.", "Su un PC poco potente, o per un uso più leggero, disattiva le animazioni."],
+    LangNote => ["explite 화면 글자의 언어입니다. 폴더 목록과 오른쪽 클릭 메뉴는 Windows 언어를 따릅니다.", "Language of explite's own text. Folder views and right-click menus follow the Windows language.", "explite の画面の言語です。フォルダーの表示と右クリック メニューは Windows の言語に従います。", "explite 界面文字的语言。文件夹视图和右键菜单跟随 Windows 语言。", "explite 介面文字的語言。資料夾檢視和右鍵功能表會跟隨 Windows 語言。", "Langue des textes d'explite. Les dossiers et les menus contextuels suivent la langue de Windows.", "Sprache der explite-Texte. Ordneransichten und Kontextmenüs folgen der Windows-Sprache.", "Idioma de los textos de explite. Las carpetas y los menús contextuales siguen el idioma de Windows.", "Lingua dei testi di explite. Le cartelle e i menu contestuali seguono la lingua di Windows."],
+    EngInstalled => ["PC에 설치된 검색 엔진 사용 중", "Using the search engine installed on this PC", "この PC にインストールされた検索エンジンを使用中", "正在使用本机安装的搜索引擎", "正在使用本機安裝的搜尋引擎", "Moteur de recherche installé sur ce PC utilisé", "Auf diesem PC installiertes Suchmodul wird verwendet", "Usando el motor de búsqueda instalado en este PC", "In uso il motore di ricerca installato sul PC"],
+    EngBundledOn => ["내장 검색 엔진 실행 중", "Built-in search engine running", "内蔵検索エンジンを実行中", "内置搜索引擎正在运行", "內建搜尋引擎執行中", "Moteur de recherche intégré actif", "Integriertes Suchmodul läuft", "Motor de búsqueda integrado en ejecución", "Motore di ricerca integrato attivo"],
+    EngBundledOff => ["내장 검색 엔진 꺼짐 (검색하면 켜집니다)", "Built-in search engine off (starts when you search)", "内蔵検索エンジン停止中 (検索すると起動します)", "内置搜索引擎已关闭（搜索时启动）", "內建搜尋引擎已關閉（搜尋時啟動）", "Moteur intégré arrêté (démarre à la recherche)", "Integriertes Suchmodul aus (startet bei der Suche)", "Motor integrado detenido (se inicia al buscar)", "Motore integrato spento (si avvia alla ricerca)"],
+    NetIndexing => [" · 네트워크 드라이브 색인 중", " · indexing network drives", " · ネットワーク ドライブをインデックス中", " · 正在为网络驱动器编制索引", " · 正在為網路磁碟機建立索引", " · indexation des lecteurs réseau", " · Netzlaufwerke werden indiziert", " · indexando unidades de red", " · indicizzazione unità di rete"],
+    NetReady => [" · 네트워크 드라이브 검색 준비됨", " · network drives ready", " · ネットワーク ドライブの検索準備完了", " · 网络驱动器已就绪", " · 網路磁碟機已就緒", " · lecteurs réseau prêts", " · Netzlaufwerke bereit", " · unidades de red listas", " · unità di rete pronte"],
+    NetToggle => ["연결된 네트워크·클라우드 드라이브도 검색", "Also search connected network and cloud drives", "接続中のネットワーク・クラウド ドライブも検索", "同时搜索已连接的网络和云驱动器", "同時搜尋已連線的網路與雲端磁碟機", "Rechercher aussi les lecteurs réseau et cloud connectés", "Auch verbundene Netz- und Cloudlaufwerke durchsuchen", "Buscar también unidades de red y nube conectadas", "Cerca anche nelle unità di rete e cloud collegate"],
+    NetNote1 => ["드라이브를 연결만 해 두면 함께 검색됩니다.", "A drive is searched as soon as it is connected.", "ドライブを接続しておくだけで検索対象になります。", "驱动器连接后即可一并搜索。", "磁碟機連線後即可一併搜尋。", "Un lecteur est recherché dès qu'il est connecté.", "Ein Laufwerk wird durchsucht, sobald es verbunden ist.", "Una unidad se busca en cuanto está conectada.", "Un'unità viene cercata appena è collegata."],
+    NetNote2 => ["처음 색인은 드라이브 크기에 따라 몇 분 걸릴 수 있습니다.", "The first index can take a few minutes on a large drive.", "初回のインデックス作成はドライブの大きさにより数分かかります。", "首次索引可能需要几分钟，取决于驱动器大小。", "第一次建立索引可能需要幾分鐘，視磁碟機大小而定。", "La première indexation peut prendre quelques minutes.", "Die erste Indizierung kann einige Minuten dauern.", "El primer índice puede tardar unos minutos.", "La prima indicizzazione può richiedere alcuni minuti."],
+    DrivesNow => ["지금 연결된 드라이브", "Drives connected now", "現在接続中のドライブ", "当前已连接的驱动器", "目前已連線的磁碟機", "Lecteurs connectés", "Verbundene Laufwerke", "Unidades conectadas", "Unità collegate"],
+    NoneFound => ["없음", "None", "なし", "无", "無", "Aucun", "Keine", "Ninguna", "Nessuna"],
+    Reindex => ["지금 다시 색인", "Re-index now", "今すぐ再インデックス", "立即重建索引", "立即重建索引", "Réindexer", "Jetzt neu indizieren", "Reindexar ahora", "Reindicizza ora"],
+    ReindexWhen => ["드라이브를 새로 연결했거나 결과가 빠질 때", "After connecting a drive, or when results are missing", "ドライブを接続したときや結果が欠けるとき", "连接新驱动器或结果缺失时", "連線新磁碟機或結果缺漏時", "Après un nouveau lecteur, ou si des résultats manquent", "Nach neuem Laufwerk oder bei fehlenden Ergebnissen", "Tras conectar una unidad o si faltan resultados", "Dopo aver collegato un'unità o se mancano risultati"],
+
+    TourTitle => ["explite 둘러보기", "explite tour", "explite ツアー", "explite 导览", "explite 導覽", "Visite d'explite", "explite-Tour", "Recorrido por explite", "Tour di explite"],
+    Tour1T => ["폴더 트리", "Folder tree", "フォルダー ツリー", "文件夹树", "資料夾樹", "Arborescence", "Ordnerbaum", "Árbol de carpetas", "Albero delle cartelle"],
+    Tour1B => ["왼쪽 폴더 트리를 열고 닫습니다 (Ctrl+B). 트리 오른쪽 경계선을 끌어 너비를 바꿉니다.", "Shows or hides the folder tree on the left (Ctrl+B). Drag its right edge to change the width.", "左のフォルダー ツリーを開閉します (Ctrl+B)。ツリーの右端をドラッグすると幅が変わります。", "打开或关闭左侧文件夹树 (Ctrl+B)。拖动其右边缘可调整宽度。", "開啟或關閉左側資料夾樹 (Ctrl+B)。拖曳其右邊緣可調整寬度。", "Affiche ou masque l'arborescence à gauche (Ctrl+B). Faites glisser son bord droit pour la redimensionner.", "Blendet den Ordnerbaum links ein oder aus (Strg+B). Den rechten Rand ziehen, um die Breite zu ändern.", "Muestra u oculta el árbol de carpetas (Ctrl+B). Arrastre su borde derecho para cambiar el ancho.", "Mostra o nasconde l'albero delle cartelle (Ctrl+B). Trascina il bordo destro per cambiarne la larghezza."],
+    Tour2T => ["창 나누기", "Split view", "画面の分割", "分屏", "分割畫面", "Volets", "Bereiche", "Dividir la vista", "Dividi la vista"],
+    Tour2B => ["화면을 1~4칸으로 나눕니다 (Ctrl+1~4). 칸 사이 경계선을 끌어 크기를 바꾸고, 두 번 클릭하면 똑같이 나뉩니다.", "Splits the window into 1 to 4 panes (Ctrl+1–4). Drag a divider to resize; double-click it to make the panes equal.", "画面を 1～4 個のペインに分割します (Ctrl+1～4)。境界線をドラッグで大きさを変え、ダブルクリックで均等にします。", "将窗口分为 1～4 个窗格 (Ctrl+1～4)。拖动分隔线调整大小，双击使窗格等分。", "將視窗分為 1～4 個窗格 (Ctrl+1～4)。拖曳分隔線調整大小，按兩下使窗格等分。", "Divise la fenêtre en 1 à 4 volets (Ctrl+1–4). Faites glisser un séparateur pour redimensionner ; double-cliquez pour égaliser.", "Teilt das Fenster in 1 bis 4 Bereiche (Strg+1–4). Trennlinie ziehen zum Anpassen, Doppelklick für gleiche Größen.", "Divide la ventana en 1 a 4 paneles (Ctrl+1–4). Arrastre un divisor para cambiar el tamaño; doble clic para igualarlos.", "Divide la finestra in 1–4 riquadri (Ctrl+1–4). Trascina un divisore per ridimensionare; doppio clic per uguagliarli."],
+    Tour3T => ["칸마다 탭", "Tabs in every pane", "ペインごとのタブ", "每个窗格的标签页", "每個窗格的索引標籤", "Onglets dans chaque volet", "Tabs in jedem Bereich", "Pestañas en cada panel", "Schede in ogni riquadro"],
+    Tour3B => ["칸마다 탭을 여러 개 엽니다. Ctrl+T 새 탭, Ctrl+W 닫기. 탭을 오른쪽 클릭하면 복제하거나 이름을 붙일 수 있습니다.", "Open several tabs in each pane. Ctrl+T opens a tab, Ctrl+W closes it. Right-click a tab to duplicate or rename it.", "ペインごとに複数のタブを開けます。Ctrl+T で新しいタブ、Ctrl+W で閉じます。タブを右クリックすると複製や名前の変更ができます。", "每个窗格可打开多个标签页。Ctrl+T 新建，Ctrl+W 关闭。右键单击标签页可复制或重命名。", "每個窗格可開啟多個索引標籤。Ctrl+T 新增，Ctrl+W 關閉。以滑鼠右鍵按一下索引標籤可複製或重新命名。", "Ouvrez plusieurs onglets par volet. Ctrl+T ouvre un onglet, Ctrl+W le ferme. Clic droit sur un onglet pour le dupliquer ou le renommer.", "Mehrere Tabs pro Bereich. Strg+T öffnet einen Tab, Strg+W schließt ihn. Rechtsklick auf einen Tab zum Duplizieren oder Umbenennen.", "Abra varias pestañas en cada panel. Ctrl+T abre una, Ctrl+W la cierra. Clic derecho en una pestaña para duplicarla o renombrarla.", "Apri più schede in ogni riquadro. Ctrl+T apre una scheda, Ctrl+W la chiude. Clic destro su una scheda per duplicarla o rinominarla."],
+    Tour4T => ["주소창과 이동 버튼", "Address bar and buttons", "アドレス バーとボタン", "地址栏和按钮", "網址列和按鈕", "Barre d'adresse et boutons", "Adressleiste und Schaltflächen", "Barra de direcciones y botones", "Barra degli indirizzi e pulsanti"],
+    Tour4B => ["왼쪽은 뒤로 · 앞으로 · 상위 폴더, 오른쪽은 새 폴더 · 보기 형식 · 새로 고침입니다. 버튼은 그 칸에만 작동합니다.", "Left: back, forward, up one folder. Right: new folder, view, refresh. The buttons act on their own pane only.", "左は戻る・進む・上のフォルダー、右は新しいフォルダー・表示形式・更新です。ボタンはそのペインにだけ働きます。", "左侧为后退、前进、上一级，右侧为新建文件夹、视图、刷新。按钮只作用于所在窗格。", "左側為返回、前進、上一層，右側為新增資料夾、檢視、重新整理。按鈕只作用於所在窗格。", "À gauche : précédent, suivant, dossier parent. À droite : nouveau dossier, affichage, actualiser. Les boutons n'agissent que sur leur volet.", "Links: zurück, vorwärts, übergeordneter Ordner. Rechts: neuer Ordner, Ansicht, aktualisieren. Die Schaltflächen wirken nur auf ihren Bereich.", "Izquierda: atrás, adelante, carpeta superior. Derecha: nueva carpeta, vista, actualizar. Los botones actúan solo en su panel.", "A sinistra: indietro, avanti, cartella superiore. A destra: nuova cartella, visualizza, aggiorna. I pulsanti agiscono solo sul proprio riquadro."],
+    Tour5T => ["파일 검색", "File search", "ファイル検索", "文件搜索", "檔案搜尋", "Recherche de fichiers", "Dateisuche", "Búsqueda de archivos", "Ricerca file"],
+    Tour5B => ["검색창을 엽니다 (Ctrl+Shift+F). pdf · docx 같은 칩으로 형식을 거르고, 결과는 '파일 위치 폴더 열기'로 원하는 칸에 띄웁니다. 검색칸 오른쪽 Aa · ab · .*는 대소문자 · 단어 단위 · 정규식, 'PC 전역'을 누르면 '이 폴더'로 바뀌어 지금 칸의 폴더 안에서만 찾습니다. *.dwg 같은 와일드카드도 됩니다. 네트워크 드라이브를 색인하는 동안 이 버튼에 도는 표시가 나타납니다.",
+               "Opens the search panel (Ctrl+Shift+F). Filter by type with chips such as pdf or docx, and open a result in any pane with 'Open file location'. Aa, ab and .* match case, whole words and regular expressions; click 'Whole PC' to switch to 'This folder' and search only the current pane's folder. Wildcards such as *.dwg work too. A spinning mark on this button means network drives are being indexed.",
+               "検索パネルを開きます (Ctrl+Shift+F)。pdf や docx などのチップで種類を絞り、結果は「ファイルの場所を開く」で好きなペインに表示します。Aa・ab・.* は大文字と小文字の区別・単語単位・正規表現、「PC 全体」を押すと「このフォルダー」に切り替わり、現在のペインのフォルダー内だけを検索します。*.dwg のようなワイルドカードも使えます。ネットワーク ドライブのインデックス中はこのボタンに回転マークが出ます。",
+               "打开搜索面板 (Ctrl+Shift+F)。用 pdf、docx 等标签筛选类型，并用“打开文件所在位置”在任意窗格中打开结果。Aa、ab、.* 分别为区分大小写、全字匹配和正则表达式；点击“整台电脑”切换为“此文件夹”，只在当前窗格的文件夹中搜索。也支持 *.dwg 这样的通配符。为网络驱动器编制索引时，此按钮上会显示旋转标记。",
+               "開啟搜尋面板 (Ctrl+Shift+F)。用 pdf、docx 等標籤篩選類型，並用「開啟檔案位置」在任一窗格開啟結果。Aa、ab、.* 分別為區分大小寫、全字拼寫須相符和規則運算式；按一下「整台電腦」切換為「此資料夾」，只在目前窗格的資料夾中搜尋。也支援 *.dwg 這類萬用字元。為網路磁碟機建立索引時，此按鈕會顯示旋轉標記。",
+               "Ouvre le panneau de recherche (Ctrl+Maj+F). Filtrez par type avec des puces comme pdf ou docx, et ouvrez un résultat dans un volet avec « Ouvrir l'emplacement ». Aa, ab et .* : respect de la casse, mot entier et expressions régulières ; « Tout le PC » bascule sur « Ce dossier » pour limiter la recherche au dossier du volet. Les jokers comme *.dwg fonctionnent aussi. Une icône qui tourne sur ce bouton signale l'indexation des lecteurs réseau.",
+               "Öffnet die Suche (Strg+Umschalt+F). Mit Chips wie pdf oder docx nach Typ filtern und ein Ergebnis über „Dateispeicherort öffnen“ in einem Bereich anzeigen. Aa, ab und .*: Groß-/Kleinschreibung, ganzes Wort und reguläre Ausdrücke; „Ganzer PC“ wechselt per Klick zu „Dieser Ordner“ und sucht dann nur im Ordner des aktuellen Bereichs. Platzhalter wie *.dwg gehen auch. Ein drehendes Zeichen auf dieser Schaltfläche bedeutet, dass Netzlaufwerke indiziert werden.",
+               "Abre el panel de búsqueda (Ctrl+Mayús+F). Filtre por tipo con etiquetas como pdf o docx y abra un resultado en cualquier panel con «Abrir ubicación». Aa, ab y .* distinguen mayúsculas, palabras completas y expresiones regulares; «Todo el PC» cambia a «Esta carpeta» para buscar solo en la carpeta del panel actual. También funcionan comodines como *.dwg. Un icono girando en este botón indica que se están indexando unidades de red.",
+               "Apre il pannello di ricerca (Ctrl+Maiusc+F). Filtra per tipo con etichette come pdf o docx e apri un risultato in un riquadro con «Apri percorso file». Aa, ab e .* distinguono maiuscole, parole intere ed espressioni regolari; «Tutto il PC» passa a «Questa cartella» per cercare solo nella cartella del riquadro attivo. Funzionano anche caratteri jolly come *.dwg. Un'icona che gira su questo pulsante indica l'indicizzazione delle unità di rete."],
+    Tour6T => ["도움말과 설정", "Help and settings", "ヘルプと設定", "帮助和设置", "說明與設定", "Aide et paramètres", "Hilfe und Einstellungen", "Ayuda y configuración", "Guida e impostazioni"],
+    Tour6B => ["? 버튼으로 이 안내를 다시 봅니다. 톱니바퀴에서 색상 테마, 파일 검색 범위, 언어, 성능을 바꿉니다.", "The ? button shows this tour again. The gear opens settings for the theme, the search scope and the language.", "? ボタンでこのツアーをもう一度見られます。歯車ではテーマ、検索範囲、言語を変更できます。", "点击 ? 按钮可再次查看本导览。齿轮按钮可更改主题、搜索范围和语言。", "按 ? 按鈕可再次檢視本導覽。齒輪按鈕可變更佈景主題、搜尋範圍和語言。", "Le bouton ? relance cette visite. La roue dentée ouvre les paramètres : thème, étendue de la recherche et langue.", "Mit ? startet diese Tour erneut. Das Zahnrad öffnet die Einstellungen für Farbschema, Suchbereich und Sprache.", "El botón ? vuelve a mostrar este recorrido. El engranaje abre la configuración del tema, el ámbito de búsqueda y el idioma.", "Il pulsante ? mostra di nuovo questo tour. L'ingranaggio apre le impostazioni di tema, ambito di ricerca e lingua."],
+    Tour7T => ["가볍게 쓰려면", "For a lighter feel", "軽く使うには", "想用得更轻快", "想用得更輕快", "Pour plus de légèreté", "Für ein leichteres Gefühl", "Para un uso más ligero", "Per un uso più leggero"],
+    Tour7B => ["저사양 PC이거나 가볍게 쓰고 싶으시면 톱니바퀴 > 성능에서 애니메이션 옵션을 꺼 주세요. 화면 분할, 패널, 설정 창이 움직임 없이 바로 바뀝니다.", "On a low-end PC, or for a lighter feel, turn Animations off under the gear > Performance. Panes, panels and the settings window then change at once, without motion.", "低スペックの PC や軽く使いたい場合は、歯車 > パフォーマンスでアニメーションをオフにしてください。分割、パネル、設定ウィンドウが動きなしですぐに切り替わります。", "如果电脑配置较低或希望更轻快，请在齿轮 > 性能中关闭动画。分屏、面板和设置窗口将立即切换，不再有动画。", "如果電腦規格較低或想要更輕快，請在齒輪 > 效能中關閉動畫。分割、面板和設定視窗會立即切換，不再有動畫。", "Sur un PC peu puissant, ou pour plus de légèreté, désactivez les animations dans la roue dentée > Performances. Volets, panneaux et paramètres changent alors aussitôt, sans mouvement.", "Auf einem schwachen PC oder für ein leichteres Gefühl Animationen unter Zahnrad > Leistung ausschalten. Bereiche, Leisten und Einstellungen wechseln dann sofort, ohne Bewegung.", "En un PC poco potente, o para un uso más ligero, desactiva las animaciones en el engranaje > Rendimiento. Paneles y configuración cambian al instante, sin movimiento.", "Su un PC poco potente, o per un uso più leggero, disattiva le animazioni da ingranaggio > Prestazioni. Riquadri, pannelli e impostazioni cambiano subito, senza movimento."],
+    Skip => ["건너뛰기", "Skip", "スキップ", "跳过", "略過", "Passer", "Überspringen", "Omitir", "Salta"],
+    Prev => ["이전", "Back", "戻る", "上一步", "上一步", "Précédent", "Zurück", "Anterior", "Indietro"],
+    Next => ["다음", "Next", "次へ", "下一步", "下一步", "Suivant", "Weiter", "Siguiente", "Avanti"],
+    Done => ["완료", "Done", "完了", "完成", "完成", "Terminé", "Fertig", "Listo", "Fine"],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_language_ids_map_to_languages() {
+        assert_eq!(from_langid(0x0412), Lang::Ko);
+        assert_eq!(from_langid(0x0409), Lang::En);
+        assert_eq!(from_langid(0x0411), Lang::Ja);
+        assert_eq!(from_langid(0x0804), Lang::ZhHans);
+        assert_eq!(from_langid(0x0404), Lang::ZhHant);
+        assert_eq!(from_langid(0x0c04), Lang::ZhHant);
+        assert_eq!(from_langid(0x040c), Lang::Fr);
+        assert_eq!(from_langid(0x0407), Lang::De);
+        assert_eq!(from_langid(0x0c0a), Lang::Es);
+        assert_eq!(from_langid(0x0410), Lang::It);
+        assert_eq!(from_langid(0x0419), Lang::En);
+    }
+
+    #[test]
+    fn codes_round_trip_and_every_text_is_filled() {
+        for (l, c, _) in LANGS {
+            assert_eq!(from_code(c), Some(l));
+            assert_eq!(code(l), c);
+        }
+        assert!(TABLE.iter().flatten().all(|s| !s.is_empty()));
+        // placeholders survive translation
+        for t in [T::TipSplit, T::Count, T::PaneN, T::InFolder] {
+            let marks = |s: &str| (s.matches("{n}").count(), s.matches("{name}").count());
+            assert!(TABLE[t as usize].iter().all(|s| marks(s) == marks(TABLE[t as usize][0])), "{t:?}");
+        }
+    }
+}

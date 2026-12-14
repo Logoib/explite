@@ -1,0 +1,8 @@
+target/
+# local notes: work logs and design docs mention internal hosts
+HANDOFF.md
+docs/
+.claude/
+.litclaude/
+# not used by the build
+vendor/everything/Everything.lng
