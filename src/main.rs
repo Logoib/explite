@@ -36,8 +36,8 @@ use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::{IOleWindow, OleInitialize};
 use windows::Win32::System::Threading::{
-    GetStartupInfoW, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTF_USESHOWWINDOW, STARTUPINFOW,
-    TerminateProcess, WaitForSingleObject,
+    GetProcessIoCounters, GetStartupInfoW, INFINITE, IO_COUNTERS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTF_USESHOWWINDOW, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::*;
@@ -236,6 +236,8 @@ thread_local! {
     static DRIVES: Cell<u32> = const { Cell::new(0) };
     /// The last query did not get the network index, which was not ready; asked again once it is.
     static NET_MISSED: Cell<bool> = const { Cell::new(false) };
+    /// Folders the network instance has listed so far in its first scan, about.
+    static NET_SEEN: Cell<Option<u64>> = const { Cell::new(None) };
     /// Query of the direct search whose results are shown; empty when Everything answers.
     static WALK_Q: RefCell<String> = const { RefCell::new(String::new()) };
     /// the user's "Animations" setting
@@ -2940,9 +2942,43 @@ fn net_indexing() -> bool {
     net_ipc(401, 50).is_none_or(|loaded| loaded == 0) || net_ipc(402, 50).is_some_and(|busy| busy != 0)
 }
 
+/// About how many folders the network instance has listed since it started. Everything 1.4 reports no
+/// progress, but its count of I/O calls gives it away: measured over SMB, about 3,500 to start and 5 a folder.
+/// shortcut: folders with thousands of files take more calls and count as several; exact only if explite lists itself.
+fn net_seen() -> Option<u64> {
+    // after the first scan the calls also hold change watching and rescans
+    if net_ipc(401, 50).is_some_and(|loaded| loaded != 0) {
+        return None;
+    }
+    let mut io = IO_COUNTERS::default();
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(find_class(everything::NET_CLASS)?, Some(&mut pid));
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let ok = GetProcessIoCounters(proc, &mut io);
+        let _ = CloseHandle(proc);
+        ok.ok()?;
+    }
+    Some(io.OtherOperationCount.saturating_sub(3500) / 5).filter(|n| *n > 0)
+}
+
+/// 1234567 as "1,234,567".
+fn grouped(n: u64) -> String {
+    let d = n.to_string();
+    let comma = |i: usize| if i > 0 && (d.len() - i) % 3 == 0 { "," } else { "" };
+    d.char_indices().map(|(i, c)| format!("{}{c}", comma(i))).collect()
+}
+
 /// Updates the indexing state and runs the spinner only while it is on.
 fn check_indexing() {
     let on = net_indexing();
+    let seen = if on { net_seen() } else { None };
+    if NET_SEEN.replace(seen) != seen {
+        let set = SET.with_borrow(|s| s.hwnd);
+        if !set.is_invalid() {
+            invalidate(set);
+        }
+    }
     let Some((main, changed)) = app(|a| (a.main, std::mem::replace(&mut a.indexing, on) != on)) else { return };
     if let Some(net) = find_class(everything::NET_CLASS).filter(|_| !on) {
         // NET_SINCE: a small index can be ready before it was ever seen being built
@@ -4226,10 +4262,20 @@ fn paint_settings(dc: HDC, rc: RECT) {
         let notes = format!("{} {}", tr(T::NetNote1), tr(T::NetNote2));
         para(dc, RECT { left: x0, top: s(132), right: x1, bottom: s(188) }, &notes, t.dim(), font);
 
+        // while indexing: why it takes long, and how far it got
+        let mut y = s(190);
+        if app(|a| a.indexing) == Some(true) {
+            para(dc, line(y, s(40)), tr(T::NetSlow), t.fg, font);
+            if let Some(n) = NET_SEEN.get() {
+                text(dc, line(y + s(40), s(24)), &tr(T::NetSeen).replace("{n}", &grouped(n)), t.accent, font, DT_LEFT);
+            }
+            y += s(72);
+        }
+
         // registered folders scroll between their heading and the buttons kept at the bottom
-        text(dc, line(s(190), s(24)), tr(T::NetList), t.fg, font, DT_LEFT);
+        text(dc, line(y, s(24)), tr(T::NetList), t.fg, font, DT_LEFT);
         let dirs = NET_DIRS.with_borrow(Vec::clone);
-        let (top, bottom, row_h) = (s(216), rc.bottom - s(60), s(26));
+        let (top, bottom, row_h) = (y + s(26), rc.bottom - s(60), s(26));
         let scroll = scroll.clamp(0, (dirs.len() as i32 * row_h - (bottom - top)).max(0));
         SET.with_borrow_mut(|s| s.scroll = scroll);
         if dirs.is_empty() {
@@ -5694,6 +5740,11 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_get_thousands_separators() {
+        assert_eq!([0, 999, 1000, 60845, 1234567].map(grouped), ["0", "999", "1,000", "60,845", "1,234,567"]);
+    }
 
     #[test]
     fn typed_extensions_are_cleaned() {
