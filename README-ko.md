@@ -18,13 +18,11 @@
 
 ## 🚀 빠른 시작
 
-아직 배포 파일이 없어 직접 빌드해야 합니다. Windows에 [Rust](https://rustup.rs)(MSVC)를 설치하고 저장소 폴더에서 실행하세요.
+1. [Releases](https://github.com/Logoib/explite/releases/latest)에서 `.zip` 파일을 내려받습니다.
+2. 원하는 곳에 압축을 풀고 `explite.exe`를 실행합니다.
 
-```
-cargo build --release
-```
+코드 서명이 없는 파일이라 처음 실행할 때 "Windows의 PC 보호" 창이 뜰 수 있습니다. **추가 정보 → 실행**을 누르세요.
 
-`target\release\explite.exe`가 생깁니다. 원하는 곳에 옮겨 놓고 실행하면 됩니다.
 처음 켜면 사용법 안내가 나오고, 오른쪽 위 `?` 버튼으로 언제든 다시 볼 수 있습니다.
 
 ## ✨ 기능
@@ -108,6 +106,16 @@ cargo build --release
 "Windows 시작 시 실행"을 켰다면 먼저 설정에서 끄세요. 그다음 트레이에서 explite를 종료하고 `explite.exe`와 위 두 폴더를 지우면 됩니다.
 
 </details>
+
+## 🛠 직접 빌드하기
+
+Windows에 [Rust](https://rustup.rs)(MSVC)를 설치하고 저장소 폴더에서 실행하세요.
+
+```
+cargo build --release
+```
+
+`target\release\explite.exe`가 생깁니다.
 
 ## 📄 라이선스
 

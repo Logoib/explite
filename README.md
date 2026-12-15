@@ -18,14 +18,12 @@ One `explite.exe`, nothing to install. Free, with no ads.
 
 ## 🚀 Quick start
 
-There is no download yet, so you build it yourself. On Windows, install [Rust](https://rustup.rs) (MSVC) and run this in the repository folder:
+1. Download the `.zip` from [Releases](https://github.com/Logoib/explite/releases/latest).
+2. Unzip it wherever you like and run `explite.exe`.
 
-```
-cargo build --release
-```
+The exe is not code-signed, so Windows may show "Windows protected your PC" the first time. Choose **More info → Run anyway**.
 
-You get `target\release\explite.exe`. Put it wherever you like and run it.
-A short tour opens the first time, and the `?` button at the top right brings it back.
+A short tour opens on the first run, and the `?` button at the top right brings it back.
 
 ## ✨ Features
 
@@ -108,6 +106,16 @@ You can change all of them in Settings.
 If you turned on "Start with Windows", turn it off in Settings first. Then exit explite from the tray and delete `explite.exe` and the two folders above.
 
 </details>
+
+## 🛠 Build it yourself
+
+On Windows, install [Rust](https://rustup.rs) (MSVC) and run this in the repository folder:
+
+```
+cargo build --release
+```
+
+You get `target\release\explite.exe`.
 
 ## 📄 License
 

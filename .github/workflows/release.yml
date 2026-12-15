@@ -1,0 +1,30 @@
+# Pushing a tag like v0.1.0 tests and builds explite, then puts the zip under Releases.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag matches the version in Cargo.toml
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME, Cargo.toml $version" }
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "explite-$env:GITHUB_REF_NAME.zip"
+          Compress-Archive target/release/explite.exe, LICENSE, THIRD-PARTY-NOTICES.txt $zip
+          "$((Get-FileHash $zip).Hash.ToLower())  $zip" | Set-Content "$zip.sha256"
+          gh release create $env:GITHUB_REF_NAME $zip "$zip.sha256" --title "explite $env:GITHUB_REF_NAME" --notes-file .github/release-notes.md
+          if ($LASTEXITCODE) { throw "gh release create failed" }
