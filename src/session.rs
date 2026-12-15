@@ -22,6 +22,8 @@ pub struct Session {
     pub n: usize,
     pub cols: Vec<f32>,
     pub row: f32,
+    /// 2 when panes sit in two rows; 0 means the usual rows for `n`
+    pub rows: usize,
     pub tree: (bool, i32),
     pub search: (bool, i32),
     pub active: usize,
@@ -38,6 +40,8 @@ pub struct Session {
     pub motion: bool,
     /// search box toggles: match case, whole word, regex, only under the pane's folder
     pub opts: [bool; 4],
+    /// every action's keys: (action code, key, key), see keys::save
+    pub keys: Vec<(String, u32, u32)>,
     pub panes: Vec<PaneS>,
 }
 
@@ -52,7 +56,7 @@ impl Session {
             out += &format!("window\t{x}\t{y}\t{w}\t{h}\t{}\n", max as u8);
         }
         let cols: Vec<String> = self.cols.iter().map(|c| format!("{c:.4}")).collect();
-        out += &format!("layout\t{}\t{:.4}\t{}\n", self.n, self.row, cols.join(","));
+        out += &format!("layout\t{}\t{:.4}\t{}\t{}\n", self.n, self.row, cols.join(","), self.rows);
         out += &format!("tree\t{}\t{}\n", self.tree.0 as u8, self.tree.1);
         out += &format!("search\t{}\t{}\n", self.search.0 as u8, self.search.1);
         out += &format!("active\t{}\n", self.active);
@@ -65,6 +69,9 @@ impl Session {
         out += &format!("intro\t{}\n", self.intro as u8);
         out += &format!("motion\t{}\n", self.motion as u8);
         out += &format!("searchopt\t{}\n", self.opts.map(|b| if b { '1' } else { '0' }).iter().collect::<String>());
+        for (code, a, b) in &self.keys {
+            out += &format!("key\t{}\t{a}\t{b}\n", clean_name(code));
+        }
         for p in &self.panes {
             out += &format!("pane\t{}\n", p.cur);
             for t in &p.tabs {
@@ -86,6 +93,7 @@ impl Session {
             n: 2,
             cols: vec![],
             row: 0.5,
+            rows: 0,
             tree: (true, 240),
             search: (false, 320),
             active: 0,
@@ -96,6 +104,7 @@ impl Session {
             intro: false,
             motion: true,
             opts: [false; 4],
+            keys: vec![],
             panes: vec![],
         };
         let flag = |v: Option<&str>| v == Some("1");
@@ -118,6 +127,7 @@ impl Session {
                         .split(',')
                         .filter_map(|x| x.parse().ok())
                         .collect();
+                    s.rows = num(f.next(), 0).max(0) as usize;
                 }
                 Some("tree") => s.tree = (flag(f.next()), num(f.next(), 240)),
                 Some("search") => s.search = (flag(f.next()), num(f.next(), 320)),
@@ -138,6 +148,12 @@ impl Session {
                     for (o, b) in s.opts.iter_mut().zip(v) {
                         *o = b;
                     }
+                }
+                Some("key") => {
+                    let code = f.next().unwrap_or("").to_string();
+                    let mut k = || f.next().and_then(|x| x.parse().ok()).unwrap_or(0u32);
+                    let (a, b) = (k(), k());
+                    s.keys.push((code, a, b));
                 }
                 Some("pane") => s.panes.push(PaneS { cur: num(f.next(), 0).max(0) as usize, tabs: vec![] }),
                 Some("tab") => {
@@ -185,6 +201,7 @@ mod tests {
             n: 3,
             cols: vec![0.3333, 0.6667],
             row: 0.5,
+            rows: 2,
             tree: (true, 260),
             search: (false, 320),
             active: 1,
@@ -195,6 +212,7 @@ mod tests {
             intro: true,
             motion: false,
             opts: [true, false, true, false],
+            keys: vec![("closetab".into(), 0x20057, 0)],
             panes: vec![
                 PaneS {
                     cur: 1,

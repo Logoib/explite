@@ -7,6 +7,7 @@ mod anim;
 mod comp;
 mod everything;
 mod i18n;
+mod keys;
 mod layout;
 mod session;
 mod theme;
@@ -15,14 +16,15 @@ use i18n::T;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FindFirstChangeNotificationW, FindNextChangeNotification, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
 };
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -30,7 +32,7 @@ use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::{IOleWindow, OleInitialize};
 use windows::Win32::System::Threading::{
-    GetStartupInfoW, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTF_USESHOWWINDOW, STARTUPINFOW,
+    GetStartupInfoW, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTF_USESHOWWINDOW, STARTUPINFOW,
     TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Controls::*;
@@ -206,12 +208,16 @@ thread_local! {
     static FONT: Cell<HFONT> = Cell::new(HFONT::default());
     static ICON: Cell<HFONT> = Cell::new(HFONT::default());
     static ICON_SM: Cell<HFONT> = Cell::new(HFONT::default());
+    /// the × on tabs and shortcut boxes
+    static ICON_XS: Cell<HFONT> = Cell::new(HFONT::default());
     /// pane address-row buttons
     static ICON_MD: Cell<HFONT> = Cell::new(HFONT::default());
     /// Everything also indexes connected network and cloud drives.
     static EV_NET: Cell<bool> = const { Cell::new(true) };
     /// the user's "Animations" setting
     static MOTION: Cell<bool> = const { Cell::new(true) };
+    /// keys of each keys::ACTS action
+    static KEYS: RefCell<Vec<[u32; 2]>> = RefCell::new(keys::defaults());
     static SET: RefCell<SetUi> = RefCell::new(SetUi::default());
     static INTRO_UI: RefCell<IntroUi> = RefCell::new(IntroUi::default());
     /// the first-run tour was finished or skipped
@@ -224,6 +230,8 @@ thread_local! {
     static BRUSHES: Cell<(HBRUSH, HBRUSH)> = Cell::new((HBRUSH::default(), HBRUSH::default()));
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static TREE_SEL: RefCell<Option<IShellItem>> = const { RefCell::new(None) };
+    /// Folder last selected in the tree to follow the active tab.
+    static TREE_AT: RefCell<String> = const { RefCell::new(String::new()) };
     static RESULTS: RefCell<Vec<everything::Item>> = const { RefCell::new(Vec::new()) };
     /// Latest results from this PC's Everything and from the network instance.
     static PARTS: RefCell<[Vec<everything::Item>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
@@ -302,6 +310,7 @@ fn make_fonts() {
         (&FONT, make_font(-(9 * DPI.get() / 72), ui)),
         (&ICON, make_font(-s(16), face)),
         (&ICON_SM, make_font(-s(10), face)),
+        (&ICON_XS, make_font(-s(6), face)),
         (&ICON_MD, make_font(-s(12), face)),
         (&TITLE, make_font(-s(17), title)),
     ] {
@@ -465,8 +474,77 @@ fn set_logo(h: HWND) {
     }
 }
 
+/// A pinned taskbar button shows its shortcut's icon, not the window's, so shortcuts to this
+/// exe in the pinned folder get the theme's logo as an .ico. A thread redoes it whenever the
+/// theme changes or the folder does (the user pins it while it runs).
+static PIN_THEME: AtomicUsize = AtomicUsize::new(0);
+static PIN_WATCH: AtomicBool = AtomicBool::new(false);
+
+fn theme_pins(i: usize) {
+    PIN_THEME.store(i, Ordering::Relaxed);
+    let Some(dir) = std::env::var_os("APPDATA")
+        .map(|a| PathBuf::from(a).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"))
+    else {
+        return;
+    };
+    let watch = !PIN_WATCH.swap(true, Ordering::Relaxed);
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        let change = if watch { FindFirstChangeNotificationW(&HSTRING::from(dir.as_os_str()), false, filter).ok() } else { None };
+        loop {
+            fix_pins(&dir, PIN_THEME.load(Ordering::Relaxed));
+            // our own Save also fires the folder change; the next pass finds nothing to do
+            let Some(c) = change else { return };
+            WaitForSingleObject(c, INFINITE);
+            let _ = FindNextChangeNotification(c);
+        }
+    });
+}
+
+fn fix_pins(dir: &std::path::Path, i: usize) {
+    let (Ok(exe), Some(local)) = (std::env::current_exe(), std::env::var_os("LOCALAPPDATA")) else { return };
+    let exe = exe.to_string_lossy().to_lowercase();
+    // one file per theme, so the shell's icon cache never serves the old colours
+    let ico = PathBuf::from(local).join("explite").join(format!("icon-{i}.ico"));
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for lnk in entries.flatten().map(|e| e.path()) {
+        if !lnk.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            continue;
+        }
+        unsafe {
+            let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else { return };
+            let Ok(file) = link.cast::<IPersistFile>() else { return };
+            let lnk_w = HSTRING::from(lnk.as_os_str());
+            let (mut target, mut icon, mut idx) = ([0u16; 520], [0u16; 520], 0);
+            if file.Load(&lnk_w, STGM_READWRITE).is_err()
+                || link.GetPath(&mut target, std::ptr::null_mut(), 0).is_err()
+                || wstr(&target).to_lowercase() != exe
+            {
+                continue;
+            }
+            let _ = link.GetIconLocation(&mut icon, &mut idx);
+            if PathBuf::from(wstr(&icon)) == ico && ico.exists() {
+                continue;
+            }
+            if !ico.exists() {
+                // written beside it first, so the shell never reads half an icon
+                let tmp = ico.with_extension("tmp");
+                let _ = std::fs::create_dir_all(ico.parent().unwrap());
+                if std::fs::write(&tmp, theme::THEMES[i].ico()).and_then(|_| std::fs::rename(&tmp, &ico)).is_err() {
+                    return;
+                }
+            }
+            if link.SetIconLocation(&HSTRING::from(ico.as_os_str()), 0).is_ok() && file.Save(None, true).is_ok() {
+                SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, Some(lnk_w.as_ptr() as _), None);
+            }
+        }
+    }
+}
+
 fn apply_theme(i: usize) {
     THEME.set(i.min(theme::THEMES.len() - 1));
+    theme_pins(THEME.get());
     let t = theme();
     make_brushes();
     set_app_dark(t.dark);
@@ -533,6 +611,10 @@ fn round(dc: HDC, r: RECT, rgb: u32) {
 }
 
 fn text(dc: HDC, r: RECT, s: &str, rgb: u32, font: HFONT, flags: DRAW_TEXT_FORMAT) {
+    // DrawTextW faults on an empty buffer with DT_END_ELLIPSIS
+    if s.is_empty() {
+        return;
+    }
     let mut w: Vec<u16> = s.encode_utf16().collect();
     let mut r = r;
     unsafe {
@@ -885,7 +967,15 @@ impl Cmd {
             Cmd::NewFolder => T::TipNewFolder,
             Cmd::View => T::TipView,
             Cmd::Refresh => T::TipRefresh,
-            Cmd::Split(n) => return tr(T::TipSplit).replace("{n}", &n.to_string()),
+            Cmd::Split(n) => {
+                let name = tr(T::TipSplit).replace("{n}", &n.to_string());
+                let key = KEYS.with_borrow(|m| m[act_index(keys::Act::LayoutN)].into_iter().find(|k| *k != 0));
+                // the layout key names one digit of its row
+                return match key {
+                    Some(k) if n <= 9 => format!("{name} ({})", keys::name(k & !0xFFFF | (0x30 + n as u32), 0)),
+                    _ => name,
+                };
+            }
             Cmd::Search => T::TipSearch,
             Cmd::Settings => T::TipSettings,
             Cmd::Min => T::TipMin,
@@ -894,11 +984,29 @@ impl Cmd {
             Cmd::Tree => T::TipTree,
             Cmd::Help => T::TipHelp,
         };
-        tr(t).into()
+        let act = match self {
+            Cmd::Back => keys::Act::Back,
+            Cmd::Forward => keys::Act::Forward,
+            Cmd::Up => keys::Act::Up,
+            Cmd::Search => keys::Act::Search,
+            Cmd::Tree => keys::Act::Tree,
+            _ => return tr(t).into(),
+        };
+        with_keys(tr(t), act, " (", ")")
     }
     fn caption(self) -> bool {
         matches!(self, Cmd::Min | Cmd::Max | Cmd::Close)
     }
+}
+
+fn act_index(a: keys::Act) -> usize {
+    keys::ACTS.iter().position(|x| x.0 == a).unwrap_or(0)
+}
+
+/// `text` followed by the action's keys between `open` and `close`, or alone when it has none.
+fn with_keys(text: &str, a: keys::Act, open: &str, close: &str) -> String {
+    let k = KEYS.with_borrow(|m| keys::names(m, a));
+    if k.is_empty() { text.into() } else { format!("{text}{open}{k}{close}") }
 }
 
 /// Buttons beside each pane's address box: navigation on the left, file actions on the right.
@@ -954,6 +1062,8 @@ impl Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum TabHit {
     Tab(usize),
+    /// the × that shows on a hovered tab
+    Close(usize),
     Plus,
     Strip,
     Btn(Cmd, RECT),
@@ -1019,8 +1129,12 @@ struct App {
     rename: Option<(usize, usize, HWND)>,
     /// a tab held down with the mouse: (pane, its place, x where it was pressed, being dragged yet)
     tab_drag: Option<(usize, usize, i32, bool)>,
+    /// where that tab would land if dropped on another pane: (pane, place)
+    tab_drop: Option<(usize, usize)>,
     /// (pane, folder being opened, file to select, attempts so far)
     pending_select: Option<(usize, String, String, u32)>,
+    /// closed tabs, newest last: (pane, place, folder, name)
+    closed: Vec<(usize, usize, String, Option<String>)>,
     /// The bundled Everything was started by us; polls while it comes up.
     ev_started: bool,
     ev_wait: u32,
@@ -1544,6 +1658,7 @@ fn refresh_labels() {
         }
         invalidate(host);
     }
+    sync_tree();
 }
 
 // ---------- painting ----------
@@ -1631,7 +1746,7 @@ fn paint_pane(dc: HDC, rc: RECT, host: HWND) {
     }) else {
         return;
     };
-    let hover = app(|a| a.panes[p].hover).flatten();
+    let (hover, drop) = app(|a| (a.panes[p].hover, a.tab_drop.filter(|d| d.0 == p).map(|d| d.1))).unwrap_or_default();
     let (th, ah) = (tab_h(), addr_h());
     fill(dc, RECT { bottom: th, ..rc }, t.tab);
     fill(dc, RECT { left: 0, top: th - 1, right: rc.right, bottom: th }, t.border());
@@ -1654,8 +1769,21 @@ fn paint_pane(dc: HDC, rc: RECT, host: HWND) {
                 fill(dc, RECT { left: r.right - 1, top: r.top + s(8), right: r.right, bottom: r.bottom - s(8) }, t.border());
             }
         }
-        let tr = RECT { left: r.left + pad, right: r.right - pad / 2, ..*r };
+        let mut tr = RECT { left: r.left + pad, right: r.right - pad / 2, ..*r };
+        if matches!(hover, Some(TabHit::Tab(h) | TabHit::Close(h)) if h == i) && labels.len() > 1 {
+            let x = tab_close_rect(r);
+            if hover == Some(TabHit::Close(i)) {
+                round(dc, x, theme::mix(if is_cur { t.bg } else { t.tab }, t.fg, 0.14));
+            }
+            glyph(dc, x, G_CLOSE, if hover == Some(TabHit::Close(i)) { t.fg } else { t.dim() }, ICON_XS.get());
+            tr.right = x.left;
+        }
         text(dc, tr, &labels[i], if is_cur { t.fg } else { t.dim() }, FONT.get(), DT_LEFT | DT_END_ELLIPSIS);
+    }
+    // where a tab dragged in from another pane would land
+    if let Some(at) = drop {
+        let x = rects.get(at).map_or_else(|| rects.last().map_or(0, |r| r.right), |r| r.left);
+        fill(dc, RECT { left: (x - s(1)).max(0), top: s(4), right: x + s(2), bottom: th - s(4) }, t.accent);
     }
     let x = rects.last().map_or(0, |r| r.right) + s(3);
     let plus = RECT { left: x, top: (th - s(26)) / 2, right: x + s(26), bottom: (th + s(26)) / 2 };
@@ -1753,6 +1881,28 @@ fn active_eb() -> Option<(usize, IExplorerBrowser)> {
     app(|a| (a.active, a.panes[a.active].tabs[a.panes[a.active].cur].eb.clone()))
 }
 
+/// Select the active tab's folder in the tree (expanding its parents), like Explorer's sidebar.
+fn sync_tree() {
+    let Some((tree, path)) = app(|a| {
+        let p = &a.panes[a.active];
+        a.show_tree.then(|| (a.tree.clone(), p.tabs[p.cur].path()))
+    })
+    .flatten() else {
+        return;
+    };
+    if path.is_empty() || TREE_AT.with_borrow(|t| *t == path) {
+        return;
+    }
+    if let Ok(item) = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(&path), None) } {
+        unsafe {
+            let st = (NSTCIS_SELECTED.0 | NSTCIS_SELECTEDNOEXPAND.0) as u32;
+            let _ = tree.SetItemState(&item, st, st);
+            let _ = tree.EnsureItemVisible(&item);
+        }
+    }
+    TREE_AT.with_borrow_mut(|t| *t = path);
+}
+
 fn set_active(i: usize) {
     let changed = app(|a| {
         let c = i < a.layout.n && a.active != i;
@@ -1764,6 +1914,7 @@ fn set_active(i: usize) {
     });
     if let Some((true, main, old, Some(new))) = changed {
         rerun_scoped();
+        sync_tree();
         invalidate(main);
         invalidate(old);
         invalidate(new);
@@ -1792,6 +1943,8 @@ fn set_layout(n: usize) {
 
 fn toggle_tree() {
     animate(|a| a.show_tree = !a.show_tree);
+    TREE_AT.with_borrow_mut(String::clear);
+    sync_tree();
 }
 
 fn toggle_search(force_on: bool) {
@@ -1855,6 +2008,11 @@ fn close_tab(p: usize, t: usize) {
             return None;
         }
         let tab = pane.tabs.remove(t);
+        a.closed.push((p, t, tab.path(), tab.name.clone()));
+        if a.closed.len() > 30 {
+            a.closed.remove(0);
+        }
+        let pane = &mut a.panes[p];
         if pane.cur >= t && pane.cur > 0 {
             pane.cur -= 1;
         }
@@ -1864,6 +2022,49 @@ fn close_tab(p: usize, t: usize) {
     if let Some((tab, cur)) = r {
         destroy_tab(tab);
         switch_tab(p, cur);
+    }
+}
+
+/// Opens the last closed tab again where it was, or a new tab in pane `p` when none is left.
+fn reopen_tab(p: usize) {
+    let Some(last) = app(|a| {
+        let (q, at, path, name) = a.closed.pop()?;
+        // its pane may be hidden now
+        let q = if q < a.layout.n { q } else { p };
+        Some((q, at.min(a.panes[q].tabs.len()), path, name))
+    }) else {
+        return;
+    };
+    match last {
+        Some((q, at, path, name)) => insert_tab(q, at, &path, name),
+        None => new_tab(p, None),
+    }
+}
+
+/// Splits off one more pane, side by side or one above the other, as far as the layouts go.
+fn split(vertical: bool) {
+    let Some(Some((l, moved))) = app(|a| a.layout.split(vertical)) else { return };
+    animate(move |a| {
+        for (k, &to) in moved.iter().enumerate().rev() {
+            if to != k {
+                a.panes.swap(k, to);
+                if a.active == k {
+                    a.active = to;
+                } else if a.active == to {
+                    a.active = k;
+                }
+            }
+        }
+        a.layout = l;
+    });
+}
+
+/// Makes the nearest pane in direction (dx, dy) active and puts the keyboard in it.
+fn move_pane(dx: i32, dy: i32) {
+    let Some(Some(j)) = app(|a| a.layout.neighbor(a.active, dx, dy)) else { return };
+    set_active(j);
+    if let Some((_, eb)) = active_eb() {
+        focus_view(&eb);
     }
 }
 
@@ -1903,6 +2104,70 @@ fn drag_tab(host: HWND, x: i32) {
     }
 }
 
+/// While a held tab is over another pane, marks where it would land there: before the tab
+/// whose middle is right of the mouse, or last when over the folder view. False over its own pane.
+fn drop_target(x: i32, y: i32) -> bool {
+    let Some((old, new, hosts)) = app(|a| {
+        let (p, ..) = a.tab_drag?;
+        let o = a.rects.get(p)?;
+        let (mx, my) = (o.left + x, o.top + y);
+        let q = a.rects.iter().position(|r| contains(r, mx, my)).filter(|&q| q != p);
+        // a pane never goes empty, so its only tab stays put
+        let new = q.filter(|_| a.panes[p].tabs.len() > 1).map(|q| {
+            let (r, pane) = (a.rects[q], &a.panes[q]);
+            let at = if my - r.top < tab_h() {
+                pane.tab_rects.iter().filter(|t| (t.left + t.right) / 2 < mx - r.left).count()
+            } else {
+                pane.tabs.len()
+            };
+            (q, at)
+        });
+        let old = std::mem::replace(&mut a.tab_drop, new);
+        Some((old, new, a.panes.iter().map(|p| p.host).collect::<Vec<_>>()))
+    })
+    .flatten() else {
+        return false;
+    };
+    if old != new {
+        for (q, _) in old.into_iter().chain(new) {
+            invalidate(hosts[q]);
+        }
+    }
+    new.is_some()
+}
+
+/// Moves tab `t` of pane `p` to place `at` in pane `q`, folder view and history included.
+fn move_tab_to(p: usize, t: usize, q: usize, at: usize) {
+    let r = app(|a| {
+        if p == q || q >= a.layout.n || a.panes[p].tabs.len() < 2 || t >= a.panes[p].tabs.len() {
+            return None;
+        }
+        let tab = a.panes[p].tabs.remove(t);
+        let src = &mut a.panes[p];
+        if src.cur >= t && src.cur > 0 {
+            src.cur -= 1;
+        }
+        let view = tab.view;
+        let at = at.min(a.panes[q].tabs.len());
+        a.panes[q].tabs.insert(at, tab);
+        Some((view, a.panes[q].host, at))
+    })
+    .flatten();
+    if let Some((view, host, at)) = r {
+        unsafe {
+            let _ = SetParent(view, Some(host));
+        }
+        switch_tab(q, at);
+    }
+}
+
+/// The close button at the right end of tab rectangle `r`.
+fn tab_close_rect(r: &RECT) -> RECT {
+    let w = s(14);
+    let right = r.right - s(7);
+    RECT { left: right - w, top: (r.top + r.bottom - w) / 2, right, bottom: (r.top + r.bottom + w) / 2 }
+}
+
 fn tab_hit(p: usize, x: i32, y: i32) -> Option<TabHit> {
     app(|a| {
         let pane = &a.panes[p];
@@ -1916,7 +2181,13 @@ fn tab_hit(p: usize, x: i32, y: i32) -> Option<TabHit> {
         if contains(&pane.plus, x, y) {
             return Some(TabHit::Plus);
         }
-        Some(pane.tab_rects.iter().position(|r| contains(r, x, y)).map_or(TabHit::Strip, TabHit::Tab))
+        let i = pane.tab_rects.iter().position(|r| contains(r, x, y));
+        // the last tab cannot close, so it shows no ×
+        Some(match i {
+            Some(i) if pane.tabs.len() > 1 && contains(&tab_close_rect(&pane.tab_rects[i]), x, y) => TabHit::Close(i),
+            Some(i) => TabHit::Tab(i),
+            None => TabHit::Strip,
+        })
     })
     .flatten()
 }
@@ -1985,15 +2256,17 @@ fn item(id: usize, text: &str) -> (usize, String, bool) {
 
 fn tab_menu(p: usize, t: usize, pt: POINT) {
     let items = [
-        item(1, tr(T::TabNew)),
+        item(1, &with_keys(tr(T::TabNew), keys::Act::NewTab, "\t", "")),
         item(5, tr(T::TabDup)),
         item(2, tr(T::TabRename)),
         item(3, tr(T::TabResetName)),
         item(0, ""),
-        item(4, tr(T::TabClose)),
+        item(6, &with_keys(tr(T::TabReopen), keys::Act::ReopenTab, "\t", "")),
+        item(4, &with_keys(tr(T::TabClose), keys::Act::CloseTab, "\t", "")),
     ];
     match popup(&items, pt) {
         1 => new_tab(p, None),
+        6 => reopen_tab(p),
         5 => duplicate_tab(p, t),
         2 => start_rename(p, t),
         3 => {
@@ -2542,6 +2815,7 @@ fn snapshot() -> Option<Session> {
             n: a.layout.n,
             cols: a.layout.cols().to_vec(),
             row: a.layout.row(),
+            rows: a.layout.rows(),
             tree: (a.show_tree, a.tree_w),
             search: (a.show_search, a.search_w),
             active: a.active,
@@ -2552,6 +2826,7 @@ fn snapshot() -> Option<Session> {
             intro: INTRO_SEEN.get(),
             motion: MOTION.get(),
             opts: FILTER.with_borrow(|f| [f.opts.case, f.opts.word, f.opts.regex, f.opts.here]),
+            keys: KEYS.with_borrow(|m| keys::save(m)),
             panes: a
                 .panes
                 .iter()
@@ -3047,6 +3322,10 @@ enum SetHit {
     Net,
     Reindex,
     Lang(usize),
+    /// (action, slot) key box, and the × that clears it
+    Key(usize, usize),
+    KeyClear(usize, usize),
+    KeysReset,
 }
 
 #[derive(Default)]
@@ -3064,6 +3343,10 @@ struct SetUi {
     /// sliding from and when, and where each was last drawn
     slide: [Option<(i32, std::time::Instant)>; 2],
     drawn: [i32; 2],
+    /// the key box waiting for a key press
+    capture: Option<(usize, usize)>,
+    /// how far the shortcut list is scrolled down
+    scroll: i32,
 }
 
 /// frames of the sliding selection highlights
@@ -3182,18 +3465,19 @@ extern "system" fn fx_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
-const SET_PAGES: [T; 4] = [T::PageTheme, T::PageSearch, T::PageLang, T::PagePerf];
+const SET_PAGES: [T; 5] = [T::PageTheme, T::PageSearch, T::PageLang, T::PagePerf, T::PageKeys];
 
 fn open_settings() {
     let old = SET.with_borrow(|s| s.hwnd);
     unsafe {
+        // the settings button opens and closes it
         if !old.is_invalid() && IsWindow(Some(old)).as_bool() {
-            let _ = SetForegroundWindow(old);
+            let _ = PostMessageW(Some(old), WM_CLOSE, WPARAM(0), LPARAM(0));
             return;
         }
         let Some(main) = app(|a| a.main) else { return };
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let mut r = RECT { left: 0, top: 0, right: s(640), bottom: s(470) };
+        let mut r = RECT { left: 0, top: 0, right: s(700), bottom: s(470) };
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE::default(), DPI.get() as u32);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let mut m = RECT::default();
@@ -3246,7 +3530,7 @@ fn open_settings() {
 
 fn paint_settings(dc: HDC, rc: RECT) {
     let t = theme();
-    let (page, hover, drives) = SET.with_borrow(|s| (s.page, s.hover, s.drives.clone()));
+    let (page, hover, drives, capture, scroll) = SET.with_borrow(|s| (s.page, s.hover, s.drives.clone(), s.capture, s.scroll));
     let font = FONT.get();
     let mut hits = Vec::new();
     let side = s(176);
@@ -3328,6 +3612,59 @@ fn paint_settings(dc: HDC, rc: RECT) {
         text(dc, RECT { left: r.left + s(38), ..r }, tr(T::Motion), t.fg, font, DT_LEFT);
         hits.push((SetHit::Motion, r));
         para(dc, RECT { left: x0, top: s(104), right: x1, bottom: rc.bottom - s(8) }, tr(T::MotionNote), t.dim(), font);
+    } else if page == 4 {
+        // rows scroll between the page title and the note and button kept at the bottom
+        let (top, bottom, row_h, box_w) = (s(58), rc.bottom - s(84), s(32), s(118));
+        let total = keys::ACTS.len() as i32 * row_h;
+        let scroll = scroll.clamp(0, (total - (bottom - top)).max(0));
+        SET.with_borrow_mut(|s| s.scroll = scroll);
+        let map = KEYS.with_borrow(|m| m.clone());
+        unsafe {
+            let _ = IntersectClipRect(dc, x0, top, x1, bottom);
+        }
+        for (i, (act, _, _)) in keys::ACTS.iter().enumerate() {
+            let y = top + i as i32 * row_h - scroll;
+            if y + row_h <= top || y >= bottom {
+                continue;
+            }
+            let r = line(y, row_h);
+            text(dc, RECT { right: x1 - 2 * box_w - s(12), ..r }, tr(act_text(*act)), t.fg, font, DT_LEFT | DT_END_ELLIPSIS);
+            for slot in 0..2 {
+                let right = x1 - (1 - slot as i32) * (box_w + s(6));
+                let b = RECT { left: right - box_w, top: y + s(3), right, bottom: y + row_h - s(3) };
+                let waiting = capture == Some((i, slot));
+                let hot = matches!(hover, Some(SetHit::Key(a, b) | SetHit::KeyClear(a, b)) if (a, b) == (i, slot));
+                fill(dc, b, t.input);
+                frame(dc, b, if waiting || hot { t.accent } else { t.border() }, 1);
+                let k = map[i][slot];
+                let label = if waiting { "…".into() } else { keys::name(k, keys::digits(*act)) };
+                let visible = b.top >= top && b.bottom <= bottom;
+                if hot && k != 0 && !waiting {
+                    let x = RECT { left: b.right - s(20), top: b.top + s(6), right: b.right - s(6), bottom: b.bottom - s(6) };
+                    if hover == Some(SetHit::KeyClear(i, slot)) {
+                        round(dc, x, theme::mix(t.input, t.fg, 0.14));
+                    }
+                    glyph(dc, x, G_CLOSE, t.fg, ICON_XS.get());
+                    if visible {
+                        hits.push((SetHit::KeyClear(i, slot), x));
+                    }
+                }
+                text(dc, RECT { left: b.left + s(8), right: b.right - s(22), ..b }, &label, t.fg, font, DT_LEFT | DT_END_ELLIPSIS);
+                if visible {
+                    hits.push((SetHit::Key(i, slot), b));
+                }
+            }
+        }
+        unsafe {
+            let _ = SelectClipRgn(dc, None);
+        }
+        fill(dc, RECT { top: bottom, bottom: bottom + 1, ..line(0, 0) }, t.border());
+        let note = if capture.is_some() { tr(T::KeyPress) } else { tr(T::KeysNote) };
+        para(dc, RECT { left: x0, top: bottom + s(8), right: x1 - s(150), bottom: rc.bottom - s(8) }, note, t.dim(), font);
+        let b = RECT { left: x1 - s(140), top: bottom + s(14), right: x1, bottom: bottom + s(46) };
+        round(dc, b, if hover == Some(SetHit::KeysReset) { theme::mix(t.accent, 0x000000, 0.15) } else { t.accent });
+        text(dc, b, tr(T::KeysReset), t.on_accent(), font, DT_CENTER);
+        hits.push((SetHit::KeysReset, b));
     } else {
         let bundled = ev_running(everything::BUNDLED_CLASS);
         let installed = everything::WINDOW_CLASSES.iter().any(|c| *c != everything::BUNDLED_CLASS && ev_running(c));
@@ -3392,6 +3729,60 @@ fn paint_settings(dc: HDC, rc: RECT) {
     SET.with_borrow_mut(|s| s.hits = hits);
 }
 
+fn act_text(a: keys::Act) -> T {
+    use keys::Act;
+    match a {
+        Act::NewTab => T::ActNewTab,
+        Act::ReopenTab => T::ActReopenTab,
+        Act::CloseTab => T::TabClose,
+        Act::NextTab => T::ActNextTab,
+        Act::PrevTab => T::ActPrevTab,
+        Act::TabN => T::ActTabN,
+        Act::SplitV => T::ActSplitV,
+        Act::SplitH => T::ActSplitH,
+        Act::PaneLeft => T::ActPaneLeft,
+        Act::PaneRight => T::ActPaneRight,
+        Act::PaneUp => T::ActPaneUp,
+        Act::PaneDown => T::ActPaneDown,
+        Act::Back => T::TipBack,
+        Act::Forward => T::TipForward,
+        Act::Up => T::TipUp,
+        Act::LayoutN => T::ActLayoutN,
+        Act::Tree => T::TipTree,
+        Act::Search => T::TipSearch,
+        Act::Address => T::ActAddress,
+    }
+}
+
+/// A key pressed while a shortcut box in the settings waits for one. True when it was used.
+fn take_key(hwnd: HWND, vk: VIRTUAL_KEY, pressed: u32) -> bool {
+    let (set, capture) = SET.with_borrow(|s| (s.hwnd, s.capture));
+    let Some((i, slot)) = capture else { return false };
+    if hwnd != set {
+        return false;
+    }
+    // a lone Ctrl, Shift or Alt waits for the rest of the combination
+    if keys::modifier_only(vk.0 as u32) {
+        return true;
+    }
+    if vk != VK_ESCAPE {
+        KEYS.with_borrow_mut(|m| keys::assign(m, i, slot, pressed));
+        keys_changed();
+    }
+    SET.with_borrow_mut(|s| s.capture = None);
+    invalidate(set);
+    true
+}
+
+/// Tooltips show the keys, so they are written again.
+fn keys_changed() {
+    let Some((main, tip, hosts)) = app(|a| (a.main, a.tip, a.panes.iter().map(|p| p.host).collect::<Vec<_>>())) else { return };
+    retip(tip, main, &ALL_CMDS);
+    for h in hosts {
+        retip(tip, h, &[PANE_LEFT, PANE_RIGHT].concat());
+    }
+}
+
 fn ev_running(class: &str) -> bool {
     unsafe { FindWindowW(&HSTRING::from(class), None) }.is_ok_and(|h| !h.is_invalid())
 }
@@ -3421,13 +3812,30 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     invalidate(hwnd);
                 }
             }
+            WM_MOUSEWHEEL => {
+                let d = (wp.0 >> 16) as u16 as i16 as i32 * s(96) / 120;
+                SET.with_borrow_mut(|u| u.scroll -= d);
+                invalidate(hwnd);
+            }
             WM_LBUTTONUP => {
                 let (x, y) = lparam_xy(lp);
-                match settings_hit(x, y) {
+                let hit = settings_hit(x, y);
+                SET.with_borrow_mut(|s| s.capture = None);
+                match hit {
+                    Some(SetHit::Key(i, slot)) => SET.with_borrow_mut(|s| s.capture = Some((i, slot))),
+                    Some(SetHit::KeyClear(i, slot)) => {
+                        KEYS.with_borrow_mut(|m| m[i][slot] = 0);
+                        keys_changed();
+                    }
+                    Some(SetHit::KeysReset) => {
+                        KEYS.set(keys::defaults());
+                        keys_changed();
+                    }
                     Some(SetHit::Page(i)) => {
                         slide_from_here(hwnd, 0);
                         SET.with_borrow_mut(|s| {
                             s.slide[1] = None;
+                            s.scroll = 0;
                             s.page = i;
                             s.drives = if i == 1 { extra_drives() } else { vec![] };
                         })
@@ -3472,6 +3880,7 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             WM_DESTROY => SET.with_borrow_mut(|s| {
                 s.hwnd = HWND::default();
                 s.opening = false;
+                s.capture = None;
             }),
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -3883,10 +4292,15 @@ fn handle_key(msg: &MSG) -> bool {
     let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-    let alt = msg.message == WM_SYSKEYDOWN;
+    let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+    let pressed = vk.0 as u32 | if ctrl { keys::CTRL } else { 0 } | if shift { keys::SHIFT } else { 0 } | if alt { keys::ALT } else { 0 };
     let focus = unsafe { GetFocus() };
-    let Some((rename, addrs, query, ext, list, active)) = app(|a| {
+    if take_key(msg.hwnd, vk, pressed) {
+        return true;
+    }
+    let Some((main, rename, addrs, query, ext, list, active)) = app(|a| {
         (
+            a.main,
             a.rename.map(|r| r.2),
             a.panes.iter().map(|p| p.addr).collect::<Vec<_>>(),
             a.search.query,
@@ -3901,6 +4315,10 @@ fn handle_key(msg: &MSG) -> bool {
     if vk == VK_ESCAPE && !POP.get().is_invalid() {
         close_pop();
         return true;
+    }
+    // the settings and tour windows keep their own keys
+    if msg.hwnd != main && !unsafe { IsChild(main, msg.hwnd) }.as_bool() {
+        return false;
     }
     if rename == Some(focus) {
         match vk {
@@ -3920,7 +4338,7 @@ fn handle_key(msg: &MSG) -> bool {
                     focus_view(&eb);
                 }
             }
-            _ if !ctrl => return false,
+            _ if !ctrl && !alt => return false,
             _ => {}
         }
         if matches!(vk, VK_RETURN | VK_ESCAPE) {
@@ -3951,46 +4369,53 @@ fn handle_key(msg: &MSG) -> bool {
         }
     }
 
-    if ctrl && !alt {
-        match vk {
-            k if (VK_1.0..=VK_4.0).contains(&k.0) => set_layout((k.0 - VK_1.0 + 1) as usize),
-            VK_T => new_tab(active, None),
-            VK_W => {
-                if let Some(t) = app(|a| a.panes[active].cur) {
-                    close_tab(active, t);
-                }
+    let Some((act, n)) = KEYS.with_borrow(|m| keys::find(m, pressed)) else { return false };
+    // keys without Ctrl or Alt type in boxes and pick files by name, so they only act in a folder view
+    if !ctrl && !alt && (focus_class_is_edit() || pane_of(focus).is_none()) {
+        return false;
+    }
+    run_act(act, n, active);
+    true
+}
+
+fn run_act(act: keys::Act, n: usize, p: usize) {
+    use keys::Act;
+    match act {
+        Act::NewTab => new_tab(p, None),
+        Act::ReopenTab => reopen_tab(p),
+        Act::CloseTab => {
+            if let Some(t) = app(|a| a.panes[p].cur) {
+                close_tab(p, t);
             }
-            VK_TAB => {
-                if let Some((cur, len)) = app(|a| (a.panes[active].cur, a.panes[active].tabs.len())) {
-                    switch_tab(active, if shift { (cur + len - 1) % len } else { (cur + 1) % len });
-                }
-            }
-            VK_B => toggle_tree(),
-            VK_F if shift => toggle_search(true),
-            VK_L => {
-                if let Some(addr) = app(|a| a.panes[active].addr) {
-                    unsafe {
-                        let _ = SetFocus(Some(addr));
-                    }
-                    send(addr, EM_SETSEL, 0, -1);
-                }
-            }
-            _ => return false,
         }
-        return true;
+        Act::NextTab | Act::PrevTab => {
+            if let Some((cur, len)) = app(|a| (a.panes[p].cur, a.panes[p].tabs.len())) {
+                switch_tab(p, if act == Act::PrevTab { (cur + len - 1) % len } else { (cur + 1) % len });
+            }
+        }
+        Act::TabN => switch_tab(p, n - 1),
+        Act::SplitV => split(true),
+        Act::SplitH => split(false),
+        Act::PaneLeft => move_pane(-1, 0),
+        Act::PaneRight => move_pane(1, 0),
+        Act::PaneUp => move_pane(0, -1),
+        Act::PaneDown => move_pane(0, 1),
+        Act::Back => navigate(SBSP_NAVIGATEBACK),
+        Act::Forward => navigate(SBSP_NAVIGATEFORWARD),
+        Act::Up => navigate(SBSP_PARENT),
+        Act::LayoutN if n <= MAX_PANES => set_layout(n),
+        Act::LayoutN => {}
+        Act::Tree => toggle_tree(),
+        Act::Search => toggle_search(true),
+        Act::Address => {
+            if let Some(addr) = app(|a| a.panes[p].addr) {
+                unsafe {
+                    let _ = SetFocus(Some(addr));
+                }
+                send(addr, EM_SETSEL, 0, -1);
+            }
+        }
     }
-    let nav = match (alt, vk) {
-        (true, VK_LEFT) => Some(SBSP_NAVIGATEBACK),
-        (true, VK_RIGHT) => Some(SBSP_NAVIGATEFORWARD),
-        (true, VK_UP) => Some(SBSP_PARENT),
-        (false, VK_BACK) if !focus_class_is_edit() && pane_of(focus).is_some() => Some(SBSP_PARENT),
-        _ => None,
-    };
-    if let Some(flag) = nav {
-        navigate(flag);
-        return true;
-    }
-    false
 }
 
 /// Let the focused shell view handle its accelerators (Del, F2, Ctrl+C ...).
@@ -4111,7 +4536,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             WM_LBUTTONDBLCLK => {
                 let (x, y) = lparam_xy(lp);
                 if let Some(Drag::Pane(_)) = hit_at(x, y) {
-                    app(|a| a.layout = Layout::new(a.layout.n));
+                    app(|a| a.layout = Layout::grid(a.layout.n, a.layout.rows()));
                     relayout();
                 }
             }
@@ -4286,9 +4711,15 @@ extern "system" fn pane_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             // the address box border follows focus
             WM_COMMAND if matches!((wp.0 >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) => invalidate(hwnd),
-            WM_LBUTTONUP | WM_CAPTURECHANGED if app(|a| a.tab_drag.take().is_some()) == Some(true) => {
+            WM_LBUTTONUP | WM_CAPTURECHANGED if app(|a| a.tab_drag.is_some()) == Some(true) => {
+                let (drag, drop, hosts) = app(|a| (a.tab_drag.take(), a.tab_drop.take(), a.panes.iter().map(|p| p.host).collect::<Vec<_>>())).unwrap_or_default();
                 if msg == WM_LBUTTONUP {
                     let _ = ReleaseCapture();
+                }
+                match (drag, drop) {
+                    (Some((p, t, ..)), Some((q, at))) if msg == WM_LBUTTONUP => move_tab_to(p, t, q, at),
+                    (_, Some((q, _))) => invalidate(hosts[q]),
+                    _ => {}
                 }
                 return LRESULT(0);
             }
@@ -4304,8 +4735,8 @@ extern "system" fn pane_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         (WM_LBUTTONDOWN | WM_LBUTTONDBLCLK, Some(TabHit::Plus)) => new_tab(p, None),
                         (WM_LBUTTONDBLCLK, Some(TabHit::Tab(t))) => start_rename(p, t),
                         (WM_LBUTTONDBLCLK, Some(TabHit::Strip)) => new_tab(p, None),
-                        (WM_MBUTTONUP, Some(TabHit::Tab(t))) => close_tab(p, t),
-                        (WM_RBUTTONUP, Some(TabHit::Tab(t))) => tab_menu(p, t, screen_pt(hwnd, x, y)),
+                        (WM_LBUTTONUP, Some(TabHit::Close(t))) | (WM_MBUTTONUP, Some(TabHit::Tab(t) | TabHit::Close(t))) => close_tab(p, t),
+                        (WM_RBUTTONUP, Some(TabHit::Tab(t) | TabHit::Close(t))) => tab_menu(p, t, screen_pt(hwnd, x, y)),
                         // the button-down already made this pane active
                         (WM_LBUTTONUP, Some(TabHit::Btn(c, r))) => run_cmd(c, screen_pt(hwnd, r.left, r.bottom)),
                         _ => {}
@@ -4314,7 +4745,10 @@ extern "system" fn pane_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 return LRESULT(0);
             }
             WM_MOUSEMOVE if app(|a| a.tab_drag.is_some()) == Some(true) => {
-                drag_tab(hwnd, lparam_xy(lp).0);
+                let (x, y) = lparam_xy(lp);
+                if !drop_target(x, y) {
+                    drag_tab(hwnd, x);
+                }
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
@@ -4454,6 +4888,7 @@ fn default_session() -> Session {
         n: 2,
         cols: vec![],
         row: 0.5,
+        rows: 0,
         tree: (true, 240),
         search: (false, 320),
         active: 0,
@@ -4464,6 +4899,7 @@ fn default_session() -> Session {
         intro: false,
         motion: true,
         opts: [false; 4],
+        keys: vec![],
         panes: vec![pane(&home), pane("D:\\"), pane("\\\\wsl.localhost"), pane(THIS_PC)],
     }
 }
@@ -4529,6 +4965,7 @@ fn main() -> Result<()> {
         LANG.set(i18n::from_code(&ses.lang).unwrap_or_else(|| i18n::from_langid(GetUserDefaultUILanguage())));
         EV_NET.set(ses.net);
         MOTION.set(ses.motion);
+        KEYS.set(keys::load(&ses.keys));
         // keys end up in the Everything query, so only well-formed extensions are kept
         let keep = |v: &Vec<String>| v.iter().filter_map(|k| clean_ext(k)).collect::<Vec<_>>();
         let [case, word, regex, here] = ses.opts;
@@ -4570,7 +5007,7 @@ fn main() -> Result<()> {
             tree_cookie,
             search,
             panes,
-            layout: Layout::from_parts(ses.n, &ses.cols, ses.row),
+            layout: Layout::from_parts(ses.n, ses.rows, &ses.cols, ses.row),
             active: ses.active.min(ses.n - 1),
             show_tree: ses.tree.0,
             tree_w: ses.tree.1.max(s(120)),
@@ -4588,7 +5025,9 @@ fn main() -> Result<()> {
             pressed: None,
             rename: None,
             tab_drag: None,
+            tab_drop: None,
             pending_select: None,
+            closed: vec![],
             ev_started: false,
             ev_wait: 0,
             net_pending: false,

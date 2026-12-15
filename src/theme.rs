@@ -74,19 +74,81 @@ impl Theme {
     }
 }
 
+/// Sizes the exe icon and the taskbar-pin .ico carry.
+pub const ICON_SIZES: [usize; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
+
+/// One icon image as a 32-bit DIB: header, bottom-up BGRA rows, then an all-zero AND mask.
+pub fn dib(px: &[u32], n: usize) -> Vec<u8> {
+    let mut b = Vec::new();
+    for v in [40u32, n as u32, 2 * n as u32] {
+        b.extend(v.to_le_bytes());
+    }
+    b.extend(1u16.to_le_bytes()); // planes
+    b.extend(32u16.to_le_bytes()); // bits per pixel
+    b.extend([0u8; 24]); // BI_RGB, size, resolution, colours
+    for row in px.chunks(n).rev() {
+        row.iter().for_each(|p| b.extend(p.to_le_bytes()));
+    }
+    b.extend(vec![0u8; n.div_ceil(32) * 4 * n]);
+    b
+}
+
 impl Theme {
-    /// App logo, n×n ARGB rows top-down: a folder in the accent colour holding a
-    /// two-pane card in the background colour, back flap shaded toward fg.
+    /// The logo as an .ico file: header, one 16-byte entry per size (256 written as 0), images.
+    pub fn ico(&self) -> Vec<u8> {
+        let imgs: Vec<Vec<u8>> = ICON_SIZES.iter().map(|&n| dib(&self.logo(n), n)).collect();
+        let mut out = Vec::new();
+        for v in [0u16, 1, imgs.len() as u16] {
+            out.extend(v.to_le_bytes());
+        }
+        let mut at = 6 + 16 * imgs.len();
+        for (&n, img) in ICON_SIZES.iter().zip(&imgs) {
+            out.extend([n as u8, n as u8, 0, 0]);
+            out.extend(1u16.to_le_bytes());
+            out.extend(32u16.to_le_bytes());
+            out.extend((img.len() as u32).to_le_bytes());
+            out.extend((at as u32).to_le_bytes());
+            at += img.len();
+        }
+        imgs.iter().for_each(|i| out.extend(i));
+        out
+    }
+
+    /// App logo, n×n ARGB rows top-down on a clear background: a folder in the accent
+    /// colour with a sheet peeking out, and a magnifier whose lens shows two lines.
     pub fn logo(&self, n: usize) -> Vec<u32> {
-        let (back, front, card) = (mix(self.accent, self.fg, 0.35), self.accent, self.bg);
-        // (x0, y0, x1, y1, corner radius, colour) on a 32 grid, painted in order.
-        let shapes = [
-            (3.0, 6.0, 14.0, 12.0, 2.0, back),
-            (3.0, 9.0, 29.0, 27.0, 2.5, back),
-            (3.0, 13.0, 29.0, 27.0, 2.5, front),
-            (14.0, 16.0, 27.0, 25.0, 1.5, card),
-            (19.75, 16.0, 21.25, 25.0, 0.0, back),
+        let (back, ring) = (mix(self.accent, 0x000000, 0.25), mix(self.accent, 0xFFFFFF, 0.45));
+        let (paper, line) = (mix(0xFFFFFF, self.accent, 0.08), mix(0xFFFFFF, 0x202020, 0.55));
+        // (kind, params, colour) on a 32 grid, painted in order; kind 0 = rounded rect
+        // (x0, y0, x1, y1, r), 1 = disc (cx, cy, r), 2 = capsule (ax, ay, bx, by, r).
+        let shapes: [(u8, [f32; 5], u32); 9] = [
+            (0, [2.0, 4.0, 12.0, 8.5, 1.5], back),
+            (0, [2.0, 6.5, 30.0, 27.0, 2.5], back),
+            (0, [5.5, 8.0, 26.5, 16.0, 1.0], paper),
+            (0, [2.0, 11.5, 30.0, 27.0, 2.5], self.accent),
+            (2, [25.5, 25.5, 29.8, 29.8, 2.0], ring),
+            (1, [20.5, 20.5, 7.2, 0.0, 0.0], ring),
+            (1, [20.5, 20.5, 5.3, 0.0, 0.0], paper),
+            (0, [17.0, 18.3, 24.0, 19.6, 0.6], line),
+            (0, [17.0, 21.4, 22.0, 22.7, 0.6], line),
         ];
+        // at title-bar size the sheet and lens lines only add noise
+        let shapes: Vec<_> = shapes.iter().enumerate().filter(|(i, _)| n > 20 || !matches!(i, 2 | 7 | 8)).map(|(_, s)| *s).collect();
+        let inside = |x: f32, y: f32, kind: u8, p: &[f32; 5]| match kind {
+            0 => {
+                let [x0, y0, x1, y1, r] = *p;
+                let dx = (x0 + r - x).max(x - (x1 - r)).max(0.0);
+                let dy = (y0 + r - y).max(y - (y1 - r)).max(0.0);
+                x >= x0 && x < x1 && y >= y0 && y < y1 && dx * dx + dy * dy <= r * r
+            }
+            1 => (x - p[0]).powi(2) + (y - p[1]).powi(2) <= p[2] * p[2],
+            _ => {
+                let [ax, ay, bx, by, r] = *p;
+                let (vx, vy) = (bx - ax, by - ay);
+                let t = (((x - ax) * vx + (y - ay) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+                (x - ax - t * vx).powi(2) + (y - ay - t * vy).powi(2) <= r * r
+            }
+        };
         let (k, u) = (4, 32.0 / n as f32); // 4×4 samples per pixel
         let mut out = vec![0; n * n];
         for (i, px) in out.iter_mut().enumerate() {
@@ -95,12 +157,7 @@ impl Theme {
                 for sx in 0..k {
                     let x = ((i % n) as f32 + (sx as f32 + 0.5) / k as f32) * u;
                     let y = ((i / n) as f32 + (sy as f32 + 0.5) / k as f32) * u;
-                    let inside = |&&(x0, y0, x1, y1, r, _): &&(f32, f32, f32, f32, f32, u32)| {
-                        let dx = (x0 + r - x).max(x - (x1 - r)).max(0.0);
-                        let dy = (y0 + r - y).max(y - (y1 - r)).max(0.0);
-                        x >= x0 && x < x1 && y >= y0 && y < y1 && dx * dx + dy * dy <= r * r
-                    };
-                    if let Some(&(.., c)) = shapes.iter().rev().find(inside) {
+                    if let Some(&(.., c)) = shapes.iter().rev().find(|(k, p, _)| inside(x, y, *k, p)) {
                         hits += 1;
                         for (j, v) in rgb.iter_mut().enumerate() {
                             *v += ((c >> (16 - 8 * j)) & 0xff) as f32;
@@ -139,13 +196,30 @@ mod tests {
     }
 
     #[test]
-    fn logo_has_folder_card_and_clear_corners() {
-        let t = &THEMES[0];
+    fn logo_has_folder_lens_and_clear_background() {
+        let t = &THEMES[1];
         let px = t.logo(32);
         assert_eq!(px[0], 0); // transparent corner
-        assert_eq!(px[20 * 32 + 6], 0xFF00_0000 | t.accent); // folder front
-        assert_eq!(px[22 * 32 + 16], 0xFF00_0000 | t.bg); // card
+        assert_eq!(px[2 * 32 + 16], 0); // nothing above the folder
+        assert_eq!(px[22 * 32 + 4], 0xFF00_0000 | t.accent); // folder front
+        assert_eq!(px[22 * 32 + 23], 0xFF00_0000 | mix(0xFFFFFF, t.accent, 0.08)); // lens
         assert_eq!(t.logo(16).len(), 256);
+    }
+
+    #[test]
+    fn ico_entries_point_at_their_images() {
+        let ico = THEMES[2].ico();
+        let u32_at = |i: usize| u32::from_le_bytes(ico[i..i + 4].try_into().unwrap()) as usize;
+        assert_eq!(&ico[..6], &[0, 0, 1, 0, 9, 0]);
+        let mut at = 6 + 16 * 9;
+        for (k, &n) in ICON_SIZES.iter().enumerate() {
+            let e = 6 + 16 * k;
+            assert_eq!(ico[e], n as u8);
+            assert_eq!(u32_at(e + 12), at);
+            assert_eq!(u32_at(at + 4), n); // DIB width
+            at += u32_at(e + 8);
+        }
+        assert_eq!(at, ico.len());
     }
 
     #[test]
