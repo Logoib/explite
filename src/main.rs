@@ -803,6 +803,16 @@ fn browse(eb: &IExplorerBrowser, path: &str) -> Result<()> {
     }
 }
 
+/// This PC opens as tiles, where the shell shows each drive's free space.
+fn in_this_pc(fv: &IFolderView2) -> bool {
+    unsafe {
+        let Ok(pidl) = fv.GetFolder::<IPersistFolder2>().and_then(|f| f.GetCurFolder()) else { return false };
+        let here = names_of(pidl).0.eq_ignore_ascii_case(THIS_PC);
+        CoTaskMemFree(Some(pidl as _));
+        here
+    }
+}
+
 fn select_item(eb: &IExplorerBrowser, full: &str) -> Result<()> {
     let pidl = parse(full)?;
     unsafe {
@@ -877,6 +887,12 @@ impl IExplorerBrowserEvents_Impl for NavEvents_Impl {
     }
     fn OnViewCreated(&self, view: Ref<IShellView>) -> Result<()> {
         if let Ok(v) = view.ok() {
+            // set on this view alone, so the tab's own mode comes back in the next folder
+            if let Ok(fv) = v.cast::<IFolderView2>()
+                && in_this_pc(&fv)
+            {
+                let _ = unsafe { fv.SetViewModeAndIconSize(FVM_TILE, 48) };
+            }
             style_view(v);
         }
         Ok(())
@@ -2528,8 +2544,10 @@ fn view_menu(pt: POINT) {
     let (m, sz, _) = VIEWS[c - 1];
     unsafe {
         let _ = fv.SetViewModeAndIconSize(m, sz);
-        // later navigations in this tab start in the same mode
-        let _ = eb.SetFolderSettings(&FOLDERSETTINGS { ViewMode: m.0 as u32, fFlags: 0 });
+        // later navigations in this tab start in the same mode, but a choice made in This PC stays there
+        if !in_this_pc(&fv) {
+            let _ = eb.SetFolderSettings(&FOLDERSETTINGS { ViewMode: m.0 as u32, fFlags: 0 });
+        }
     }
     // the shell view can leave pieces of the old layout behind
     if let Some(host) = app(|a| a.panes.get(a.active).map(|p| p.host)).flatten() {
@@ -4811,7 +4829,12 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 // Only follow selections the user made in the tree, not ones set while it loads.
                 let item = TREE_SEL.with_borrow_mut(Option::take);
                 let tree_focus = app(|a| IsChild(a.tree_host, GetFocus()).as_bool()).unwrap_or(false);
+                let at = app(|a| a.panes[a.active].tabs[a.panes[a.active].cur].path()).unwrap_or_default();
                 if let (Some(item), true, Some((_, eb))) = (item, tree_focus, active_eb()) {
+                    // following the tab from a pinned folder to its place under the desktop is not a new visit
+                    if parsing_name(&item).is_ok_and(|n| n == at) {
+                        return LRESULT(0);
+                    }
                     if let Ok(pidl) = SHGetIDListFromObject(&item) {
                         let _ = eb.BrowseToIDList(pidl, SBSP_ABSOLUTE);
                         CoTaskMemFree(Some(pidl as _));
@@ -5297,6 +5320,14 @@ mod tests {
         assert!(shown_in_quick(Some(true)));
         assert!(!shown_in_quick(Some(false)));
         assert!(shown_in_quick(None));
+    }
+
+    #[test]
+    fn this_pc_is_known_by_its_parsing_name() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let pidl = parse(THIS_PC).unwrap();
+        assert!(names_of(pidl).0.eq_ignore_ascii_case(THIS_PC));
+        unsafe { CoTaskMemFree(Some(pidl as _)) };
     }
 
     #[test]
