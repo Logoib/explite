@@ -30,8 +30,9 @@ pub struct Session {
     pub theme: String,
     /// screen language code (i18n::LANGS); empty means the Windows language
     pub lang: String,
-    /// Everything also indexes connected network and cloud drives.
+    /// Index the registered network and cloud folders, listed in `net_dirs`.
     pub net: bool,
+    pub net_dirs: Vec<String>,
     /// Search filter: folders, checked filter keys, extensions the user added.
     pub filter: (bool, Vec<String>, Vec<String>),
     /// The first-run tour was finished or skipped.
@@ -63,6 +64,9 @@ impl Session {
         out += &format!("theme\t{}\n", clean_name(&self.theme));
         out += &format!("lang\t{}\n", clean_name(&self.lang));
         out += &format!("net\t{}\n", self.net as u8);
+        for d in &self.net_dirs {
+            out += &format!("netdir\t{}\n", clean_name(d));
+        }
         let (folder, on, custom) = &self.filter;
         let list = |v: &Vec<String>| v.iter().map(|x| clean_name(x).replace(',', "")).collect::<Vec<_>>().join(",");
         out += &format!("filter\t{}\t{}\t{}\n", *folder as u8, list(on), list(custom));
@@ -100,6 +104,7 @@ impl Session {
             theme: String::new(),
             lang: String::new(),
             net: true,
+            net_dirs: vec![],
             filter: (false, vec![], vec![]),
             intro: false,
             motion: true,
@@ -135,6 +140,7 @@ impl Session {
                 Some("theme") => s.theme = f.next().unwrap_or("").to_string(),
                 Some("lang") => s.lang = f.next().unwrap_or("").to_string(),
                 Some("net") => s.net = flag(f.next()),
+                Some("netdir") => s.net_dirs.extend(f.next().filter(|d| !d.is_empty()).map(String::from)),
                 Some("filter") => {
                     let folder = flag(f.next());
                     let mut list = || f.next().unwrap_or("").split(',').filter(|x| !x.is_empty()).map(String::from).collect();
@@ -208,6 +214,7 @@ mod tests {
             theme: "Dark Modern".into(),
             lang: "ja".into(),
             net: false,
+            net_dirs: vec!["Z:\\과제".into(), "\\\\srv\\share".into()],
             filter: (true, vec!["pdf".into(), "dwg".into()], vec!["dwg".into()]),
             intro: true,
             motion: false,
