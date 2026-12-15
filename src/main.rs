@@ -12,6 +12,7 @@ mod layout;
 mod net;
 mod session;
 mod spot;
+mod sticky;
 mod theme;
 mod tray;
 
@@ -1577,6 +1578,7 @@ fn create_tree(main: HWND) -> Result<(HWND, INameSpaceTreeControl, HWND, HWND, u
         if let Ok(parent) = GetParent(tv) {
             let _ = SetWindowSubclass(parent, Some(draw_star), 1, 0);
         }
+        sticky::attach(host, hwnd, tv)?;
         if let Ok(pidl) = quick_access().and_then(|q| SHGetIDListFromObject(&q)) {
             let e = SHChangeNotifyEntry { pidl, fRecursive: FALSE };
             // pinning and unpinning arrive as an "extended event" on the Home folder
@@ -2146,9 +2148,9 @@ fn active_eb() -> Option<(usize, IExplorerBrowser)> {
 
 /// Select the active tab's folder in the tree (expanding its parents), like Explorer's sidebar.
 fn sync_tree() {
-    let Some((tree, path)) = app(|a| {
+    let Some((tree, tv, path)) = app(|a| {
         let p = &a.panes[a.active];
-        a.show_tree.then(|| (a.tree.clone(), p.tabs[p.cur].path()))
+        a.show_tree.then(|| (a.tree.clone(), a.tree_tv, p.tabs[p.cur].path()))
     })
     .flatten() else {
         return;
@@ -2161,6 +2163,7 @@ fn sync_tree() {
             let st = (NSTCIS_SELECTED.0 | NSTCIS_SELECTEDNOEXPAND.0) as u32;
             let _ = tree.SetItemState(&item, st, st);
             let _ = tree.EnsureItemVisible(&item);
+            sticky::uncover(tv);
         }
     }
     TREE_AT.with_borrow_mut(|t| *t = path);
@@ -5583,6 +5586,7 @@ fn main() -> Result<()> {
         register(w!("ExpliteFilterPop"), Some(pop_proc), WNDCLASS_STYLES(0));
         register(w!("ExpliteFx"), Some(fx_proc), WNDCLASS_STYLES(0));
         register(w!("ExpliteSpot"), Some(spot::spot_proc), WNDCLASS_STYLES(0));
+        register(w!("ExpliteSticky"), Some(sticky::sticky_proc), WNDCLASS_STYLES(0));
 
         let ses = start_session();
         THEME.set(theme::by_name(&ses.theme));
