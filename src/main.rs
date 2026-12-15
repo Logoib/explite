@@ -10,7 +10,9 @@ mod i18n;
 mod keys;
 mod layout;
 mod session;
+mod spot;
 mod theme;
+mod tray;
 
 use i18n::T;
 use std::cell::{Cell, RefCell};
@@ -224,6 +226,8 @@ thread_local! {
     static INTRO_SEEN: Cell<bool> = const { Cell::new(false) };
     /// tour page title
     static TITLE: Cell<HFONT> = Cell::new(HFONT::default());
+    /// what is typed in the global search box
+    static BIG: Cell<HFONT> = Cell::new(HFONT::default());
     static THEME: Cell<usize> = const { Cell::new(0) };
     static LANG: Cell<i18n::Lang> = const { Cell::new(i18n::Lang::Ko) };
     /// (input background, sidebar background) brushes for WM_CTLCOLOR*.
@@ -313,6 +317,7 @@ fn make_fonts() {
         (&ICON_XS, make_font(-s(6), face)),
         (&ICON_MD, make_font(-s(12), face)),
         (&TITLE, make_font(-s(17), title)),
+        (&BIG, make_font(-s(18), ui)),
     ] {
         let old = cell.with(|c| c.replace(f));
         if !old.is_invalid() {
@@ -472,6 +477,7 @@ fn set_logo(h: HWND) {
             let _ = DeleteObject(mask.into());
         }
     }
+    tray::icon(h, NIM_MODIFY);
 }
 
 /// A pinned taskbar button shows its shortcut's icon, not the window's, so shortcuts to this
@@ -542,6 +548,17 @@ fn fix_pins(dir: &std::path::Path, i: usize) {
     }
 }
 
+/// Colors a search result list.
+fn style_list(list: HWND) {
+    let t = theme();
+    unsafe {
+        let _ = SetWindowTheme(list, control_theme(), None);
+    }
+    send(list, LVM_SETBKCOLOR, 0, cr(t.side).0 as isize);
+    send(list, LVM_SETTEXTBKCOLOR, 0, cr(t.side).0 as isize);
+    send(list, LVM_SETTEXTCOLOR, 0, cr(t.fg).0 as isize);
+}
+
 fn apply_theme(i: usize) {
     THEME.set(i.min(theme::THEMES.len() - 1));
     theme_pins(THEME.get());
@@ -566,10 +583,7 @@ fn apply_theme(i: usize) {
         let _ = SetWindowTheme(tv, control_theme(), None);
         send(tv, TVM_SETBKCOLOR, 0, cr(t.side).0 as isize);
         send(tv, TVM_SETTEXTCOLOR, 0, cr(t.fg).0 as isize);
-        let _ = SetWindowTheme(list, control_theme(), None);
-        send(list, LVM_SETBKCOLOR, 0, cr(t.side).0 as isize);
-        send(list, LVM_SETTEXTBKCOLOR, 0, cr(t.side).0 as isize);
-        send(list, LVM_SETTEXTCOLOR, 0, cr(t.fg).0 as isize);
+        style_list(list);
         let _ = SetWindowTheme(tip, control_theme(), None);
         for eb in ebs {
             if let Ok(v) = eb.GetCurrentView::<IShellView>() {
@@ -1387,6 +1401,15 @@ fn create_search(main: HWND) -> Search {
         send(ext, EM_SETCUEBANNER, 1, wide(tr(T::CueExt)).as_ptr() as isize);
         let _complete = autocomplete(ext);
         let status = child(w!("STATIC"), "", WINDOW_STYLE::default(), host, 0);
+        let list = result_list(host);
+        let open = child(w!("BUTTON"), tr(T::OpenBtn), WINDOW_STYLE(BS_OWNERDRAW as u32), host, ID_OPEN);
+        Search { host, query, ext, _complete, status, list, open }
+    }
+}
+
+/// An empty list of search results: name with its icon, then folder.
+fn result_list(host: HWND) -> HWND {
+    unsafe {
         let list = child(
             WC_LISTVIEWW,
             "",
@@ -1404,8 +1427,7 @@ fn create_search(main: HWND) -> Search {
             let col = LVCOLUMNW { mask: LVCF_WIDTH, cx: s(*cx), ..Default::default() };
             send(list, LVM_INSERTCOLUMNW, i, &col as *const _ as isize);
         }
-        let open = child(w!("BUTTON"), tr(T::OpenBtn), WINDOW_STYLE(BS_OWNERDRAW as u32), host, ID_OPEN);
-        Search { host, query, ext, _complete, status, list, open }
+        list
     }
 }
 
@@ -2232,7 +2254,10 @@ fn commit_rename(keep: bool) {
 
 /// Shows a popup menu at a screen point and returns the chosen id (0 = none).
 fn popup(items: &[(usize, String, bool)], pt: POINT) -> usize {
-    let Some(main) = app(|a| a.main) else { return 0 };
+    app(|a| a.main).map_or(0, |main| popup_on(main, items, pt))
+}
+
+fn popup_on(owner: HWND, items: &[(usize, String, bool)], pt: POINT) -> usize {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return 0 };
         for (id, text, checked) in items {
@@ -2244,7 +2269,7 @@ fn popup(items: &[(usize, String, bool)], pt: POINT) -> usize {
             };
             let _ = AppendMenuW(menu, flags, *id, &HSTRING::from(text.as_str()));
         }
-        let c = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, main, None).0;
+        let c = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, owner, None).0;
         let _ = DestroyMenu(menu);
         c as usize
     }
@@ -2682,10 +2707,26 @@ fn show_results(src: usize, items: Vec<everything::Item>) {
         return;
     };
     PARTS.with_borrow_mut(|p| p[src] = items);
+    let items = fill_results(list, PARTS.with_borrow(|p| p.clone()));
+    let more = if pending { tr(T::NetWaiting) } else { "" };
+    let inside = if FILTER.with_borrow(|f| f.opts.here) {
+        match pane_folder() {
+            Some(p) => tr(T::InFolder).replace("{name}", p.trim_end_matches('\\').rsplit('\\').next().unwrap_or(&p)),
+            None => tr(T::AllNotFolder).into(),
+        }
+    } else {
+        String::new()
+    };
+    set_text(status, &format!("{}{inside}{more}", tr(T::Count).replace("{n}", &items.len().to_string())));
+    RESULTS.with_borrow_mut(|r| *r = items);
+}
+
+/// Shows both instances' results in `list`; returns them as listed.
+fn fill_results(list: HWND, parts: [Vec<everything::Item>; 2]) -> Vec<everything::Item> {
     // an installed Everything may index the same network folders: keep one row per path
     let mut seen = std::collections::HashSet::new();
     let items: Vec<everything::Item> =
-        PARTS.with_borrow(|p| p.concat()).into_iter().filter(|it| seen.insert(it.full().to_lowercase())).collect();
+        parts.concat().into_iter().filter(|it| seen.insert(it.full().to_lowercase())).collect();
     send(list, WM_SETREDRAW, 0, 0);
     send(list, LVM_DELETEALLITEMS, 0, 0);
     for (i, it) in items.iter().enumerate() {
@@ -2703,17 +2744,7 @@ fn show_results(src: usize, items: Vec<everything::Item>) {
         send(list, LVM_SETITEMTEXTW, i, &sub as *const _ as isize);
     }
     send(list, WM_SETREDRAW, 1, 0);
-    let more = if pending { tr(T::NetWaiting) } else { "" };
-    let inside = if FILTER.with_borrow(|f| f.opts.here) {
-        match pane_folder() {
-            Some(p) => tr(T::InFolder).replace("{name}", p.trim_end_matches('\\').rsplit('\\').next().unwrap_or(&p)),
-            None => tr(T::AllNotFolder).into(),
-        }
-    } else {
-        String::new()
-    };
-    set_text(status, &format!("{}{inside}{more}", tr(T::Count).replace("{n}", &items.len().to_string())));
-    RESULTS.with_borrow_mut(|r| *r = items);
+    items
 }
 
 fn selected_result() -> Option<everything::Item> {
@@ -2808,7 +2839,7 @@ fn snapshot() -> Option<Session> {
         let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let window = unsafe { GetWindowPlacement(a.main, &mut wp) }.ok().map(|_| {
             let r = wp.rcNormalPosition;
-            (r.left, r.top, r.right - r.left, r.bottom - r.top, wp.showCmd == SW_SHOWMAXIMIZED.0 as u32)
+            (r.left, r.top, r.right - r.left, r.bottom - r.top, wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 || tray::waits_maximized())
         });
         Session {
             window,
@@ -2825,6 +2856,7 @@ fn snapshot() -> Option<Session> {
             filter: FILTER.with_borrow(|f| (f.folder, f.on.clone(), f.custom.clone())),
             intro: INTRO_SEEN.get(),
             motion: MOTION.get(),
+            tray: tray::ON_CLOSE.get(),
             opts: FILTER.with_borrow(|f| [f.opts.case, f.opts.word, f.opts.regex, f.opts.here]),
             keys: KEYS.with_borrow(|m| keys::save(m)),
             panes: a
@@ -3319,6 +3351,8 @@ enum SetHit {
     Page(usize),
     Theme(usize),
     Motion,
+    TrayClose,
+    AutoStart,
     Net,
     Reindex,
     Lang(usize),
@@ -3465,7 +3499,7 @@ extern "system" fn fx_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
-const SET_PAGES: [T; 5] = [T::PageTheme, T::PageSearch, T::PageLang, T::PagePerf, T::PageKeys];
+const SET_PAGES: [T; 6] = [T::PageTheme, T::PageSearch, T::PageLang, T::PagePerf, T::PageKeys, T::PageTray];
 
 fn open_settings() {
     let old = SET.with_borrow(|s| s.hwnd);
@@ -3635,7 +3669,8 @@ fn paint_settings(dc: HDC, rc: RECT) {
                 let waiting = capture == Some((i, slot));
                 let hot = matches!(hover, Some(SetHit::Key(a, b) | SetHit::KeyClear(a, b)) if (a, b) == (i, slot));
                 fill(dc, b, t.input);
-                frame(dc, b, if waiting || hot { t.accent } else { t.border() }, 1);
+                let taken = *act == keys::Act::Spotlight && tray::is_taken(slot);
+                frame(dc, b, if taken { 0xD13438 } else if waiting || hot { t.accent } else { t.border() }, 1);
                 let k = map[i][slot];
                 let label = if waiting { "…".into() } else { keys::name(k, keys::digits(*act)) };
                 let visible = b.top >= top && b.bottom <= bottom;
@@ -3659,12 +3694,38 @@ fn paint_settings(dc: HDC, rc: RECT) {
             let _ = SelectClipRgn(dc, None);
         }
         fill(dc, RECT { top: bottom, bottom: bottom + 1, ..line(0, 0) }, t.border());
-        let note = if capture.is_some() { tr(T::KeyPress) } else { tr(T::KeysNote) };
+        let taken = tray::taken_text();
+        let note = match capture {
+            Some((i, _)) if keys::ACTS[i].0 == keys::Act::Spotlight => tr(T::KeyPressGlobal),
+            Some(_) => tr(T::KeyPress),
+            None => taken.as_deref().unwrap_or(tr(T::KeysNote)),
+        };
         para(dc, RECT { left: x0, top: bottom + s(8), right: x1 - s(150), bottom: rc.bottom - s(8) }, note, t.dim(), font);
         let b = RECT { left: x1 - s(140), top: bottom + s(14), right: x1, bottom: bottom + s(46) };
         round(dc, b, if hover == Some(SetHit::KeysReset) { theme::mix(t.accent, 0x000000, 0.15) } else { t.accent });
         text(dc, b, tr(T::KeysReset), t.on_accent(), font, DT_CENTER);
         hits.push((SetHit::KeysReset, b));
+    } else if page == 5 {
+        let rows = [
+            (SetHit::TrayClose, tray::ON_CLOSE.get(), T::TrayClose, T::TrayCloseNote),
+            (SetHit::AutoStart, tray::autostart(), T::AutoStart, T::AutoStartNote),
+        ];
+        for (i, (hit, on, label, note)) in rows.into_iter().enumerate() {
+            let r = line(s(62) + i as i32 * s(122), s(34));
+            if hover == Some(hit) {
+                round(dc, r, theme::mix(t.bg, t.fg, 0.07));
+            }
+            let bx = RECT { left: r.left + s(8), top: r.top + s(8), right: r.left + s(26), bottom: r.bottom - s(8) };
+            if on {
+                round(dc, bx, t.accent);
+                glyph(dc, bx, G_CHECK, t.on_accent(), ICON_SM.get());
+            } else {
+                frame(dc, bx, t.dim(), 1);
+            }
+            text(dc, RECT { left: r.left + s(38), ..r }, tr(label), t.fg, font, DT_LEFT);
+            hits.push((hit, r));
+            para(dc, RECT { left: r.left + s(38), top: r.bottom + s(4), right: x1, bottom: r.bottom + s(80) }, tr(note), t.dim(), font);
+        }
     } else {
         let bundled = ev_running(everything::BUNDLED_CLASS);
         let installed = everything::WINDOW_CLASSES.iter().any(|c| *c != everything::BUNDLED_CLASS && ev_running(c));
@@ -3750,6 +3811,7 @@ fn act_text(a: keys::Act) -> T {
         Act::LayoutN => T::ActLayoutN,
         Act::Tree => T::TipTree,
         Act::Search => T::TipSearch,
+        Act::Spotlight => T::ActSpotlight,
         Act::Address => T::ActAddress,
     }
 }
@@ -3765,6 +3827,13 @@ fn take_key(hwnd: HWND, vk: VIRTUAL_KEY, pressed: u32) -> bool {
     if keys::modifier_only(vk.0 as u32) {
         return true;
     }
+    // a global key alone would be lost to every other program
+    if vk != VK_ESCAPE && keys::ACTS[i].0 == keys::Act::Spotlight && !keys::global_ok(pressed) {
+        unsafe {
+            MessageBeep(MB_ICONWARNING).ok();
+        }
+        return true;
+    }
     if vk != VK_ESCAPE {
         KEYS.with_borrow_mut(|m| keys::assign(m, i, slot, pressed));
         keys_changed();
@@ -3774,13 +3843,15 @@ fn take_key(hwnd: HWND, vk: VIRTUAL_KEY, pressed: u32) -> bool {
     true
 }
 
-/// Tooltips show the keys, so they are written again.
+/// Tooltips show the keys, so they are written again; the global key is registered anew.
 fn keys_changed() {
+    tray::register_keys();
     let Some((main, tip, hosts)) = app(|a| (a.main, a.tip, a.panes.iter().map(|p| p.host).collect::<Vec<_>>())) else { return };
     retip(tip, main, &ALL_CMDS);
     for h in hosts {
         retip(tip, h, &[PANE_LEFT, PANE_RIGHT].concat());
     }
+    tray::icon(main, NIM_MODIFY);
 }
 
 fn ev_running(class: &str) -> bool {
@@ -3849,6 +3920,8 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         apply_lang(i18n::LANGS[i].0)
                     }
                     Some(SetHit::Motion) => MOTION.set(!MOTION.get()),
+                    Some(SetHit::TrayClose) => tray::ON_CLOSE.set(!tray::ON_CLOSE.get()),
+                    Some(SetHit::AutoStart) => tray::set_autostart(!tray::autostart()),
                     Some(SetHit::Net) => {
                         EV_NET.set(!EV_NET.get());
                         sync_net();
@@ -4295,7 +4368,7 @@ fn handle_key(msg: &MSG) -> bool {
     let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
     let pressed = vk.0 as u32 | if ctrl { keys::CTRL } else { 0 } | if shift { keys::SHIFT } else { 0 } | if alt { keys::ALT } else { 0 };
     let focus = unsafe { GetFocus() };
-    if take_key(msg.hwnd, vk, pressed) {
+    if take_key(msg.hwnd, vk, pressed) || spot::key(msg.hwnd, vk, ctrl) {
         return true;
     }
     let Some((main, rename, addrs, query, ext, list, active)) = app(|a| {
@@ -4407,6 +4480,7 @@ fn run_act(act: keys::Act, n: usize, p: usize) {
         Act::LayoutN => {}
         Act::Tree => toggle_tree(),
         Act::Search => toggle_search(true),
+        Act::Spotlight => spot::toggle(),
         Act::Address => {
             if let Some(addr) = app(|a| a.panes[p].addr) {
                 unsafe {
@@ -4662,10 +4736,18 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     let _ = session::save(&snap);
                 }
                 if msg == WM_CLOSE {
-                    let _ = DestroyWindow(hwnd);
+                    if tray::stays(hwnd) {
+                        tray::hide(hwnd);
+                    } else {
+                        let _ = DestroyWindow(hwnd);
+                    }
                 }
             }
+            WM_HOTKEY => tray::hotkey(lp),
+            tray::WM_APP_TRAY => tray::clicked(hwnd, lp.0 as u32),
+            WM_COMMAND => tray::command(hwnd, wp.0 as u16),
             WM_DESTROY => {
+                tray::end(hwnd);
                 if let Some(a) = APP.take() {
                     if a.ev_started {
                         stop_everything(Ev::Local);
@@ -4681,6 +4763,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
                 PostQuitMessage(0);
             }
+            _ if msg != 0 && msg == tray::TASKBAR.get() => tray::icon(hwnd, NIM_ADD),
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
         LRESULT(0)
@@ -4898,6 +4981,7 @@ fn default_session() -> Session {
         filter: (false, vec![], vec![]),
         intro: false,
         motion: true,
+        tray: true,
         opts: [false; 4],
         keys: vec![],
         panes: vec![pane(&home), pane("D:\\"), pane("\\\\wsl.localhost"), pane(THIS_PC)],
@@ -4906,7 +4990,7 @@ fn default_session() -> Session {
 
 /// Command-line folders win over the saved session; each opens in its own pane.
 fn start_session() -> Session {
-    let args: Vec<String> = std::env::args().skip(1).take(MAX_PANES).collect();
+    let args: Vec<String> = std::env::args().skip(1).filter(|a| a != tray::ARG).take(MAX_PANES).collect();
     let mut s = session::load().unwrap_or_else(default_session);
     if !args.is_empty() {
         s.n = args.len().max(2);
@@ -4942,6 +5026,10 @@ fn register(name: PCWSTR, proc: WNDPROC, style: WNDCLASS_STYLES) {
 fn main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let background = std::env::args().any(|a| a == tray::ARG);
+        if tray::hand_over(background, std::env::args().skip(1).any(|a| a != tray::ARG)) {
+            return Ok(());
+        }
         OleInitialize(None)?; // shell views need OLE for drag and drop
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -4958,6 +5046,7 @@ fn main() -> Result<()> {
         register(w!("ExpliteDim"), Some(dim_proc), WNDCLASS_STYLES(0));
         register(w!("ExpliteFilterPop"), Some(pop_proc), WNDCLASS_STYLES(0));
         register(w!("ExpliteFx"), Some(fx_proc), WNDCLASS_STYLES(0));
+        register(w!("ExpliteSpot"), Some(spot::spot_proc), WNDCLASS_STYLES(0));
 
         let ses = start_session();
         THEME.set(theme::by_name(&ses.theme));
@@ -4965,6 +5054,7 @@ fn main() -> Result<()> {
         LANG.set(i18n::from_code(&ses.lang).unwrap_or_else(|| i18n::from_langid(GetUserDefaultUILanguage())));
         EV_NET.set(ses.net);
         MOTION.set(ses.motion);
+        tray::ON_CLOSE.set(ses.tray);
         KEYS.set(keys::load(&ses.keys));
         // keys end up in the Everything query, so only well-formed extensions are kept
         let keep = |v: &Vec<String>| v.iter().filter_map(|k| clean_ext(k)).collect::<Vec<_>>();
@@ -5035,6 +5125,8 @@ fn main() -> Result<()> {
             spin: 0,
         }));
         apply_theme(THEME.get());
+        spot::create()?;
+        tray::start(main);
 
         let mut show_cmd = SW_SHOWDEFAULT;
         if let Some((x, y, w, h, max)) = ses.window {
@@ -5057,10 +5149,14 @@ fn main() -> Result<()> {
         if si.dwFlags.contains(STARTF_USESHOWWINDOW) && si.wShowWindow == SW_SHOWNOACTIVATE.0 as u16 {
             show_cmd = SW_SHOWNOACTIVATE;
         }
-        let _ = ShowWindow(main, show_cmd);
+        if background {
+            tray::start_hidden(show_cmd);
+        } else {
+            let _ = ShowWindow(main, show_cmd);
+        }
         SetTimer(Some(main), TIMER_INDEX, 1000, None);
         INTRO_SEEN.set(ses.intro);
-        if !ses.intro {
+        if !ses.intro && !background {
             open_intro(show_cmd != SW_SHOWNOACTIVATE);
         }
 

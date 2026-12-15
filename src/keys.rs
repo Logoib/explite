@@ -27,11 +27,13 @@ pub enum Act {
     LayoutN,
     Tree,
     Search,
+    /// the search box over any program; its keys are registered with Windows
+    Spotlight,
     Address,
 }
 
 /// (action, session code, default keys), in settings order.
-pub const ACTS: [(Act, &str, [u32; 2]); 19] = [
+pub const ACTS: [(Act, &str, [u32; 2]); 20] = [
     (Act::NewTab, "newtab", [CTRL | 0x54, CTRL | SHIFT | 0x44]), // T, Shift+D
     (Act::ReopenTab, "reopentab", [CTRL | SHIFT | 0x54, 0]),
     (Act::CloseTab, "closetab", [CTRL | SHIFT | 0x57, CTRL | 0x57]), // W
@@ -50,6 +52,7 @@ pub const ACTS: [(Act, &str, [u32; 2]); 19] = [
     (Act::LayoutN, "layoutn", [ALT | 0x31, 0]),
     (Act::Tree, "tree", [CTRL | 0x42, 0]),           // B
     (Act::Search, "search", [CTRL | SHIFT | 0x46, 0]), // F
+    (Act::Spotlight, "spotlight", [CTRL | ALT | 0x20, 0]), // Space
     (Act::Address, "address", [CTRL | 0x4C, ALT | 0x44]), // L, D
 ];
 
@@ -71,6 +74,11 @@ fn in_row(vk: u32, last: u32) -> bool {
 /// Keys that only say which modifiers are held.
 pub fn modifier_only(vk: u32) -> bool {
     matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5 | 0x14 | 0x90)
+}
+
+/// Whether `k` may be taken from every program: only together with Ctrl or Alt.
+pub fn global_ok(k: u32) -> bool {
+    k & 0xFFFF != 0 && k & (CTRL | ALT) != 0
 }
 
 /// The action `pressed` triggers, and for a digit action the digit (1..9).
@@ -205,7 +213,16 @@ mod tests {
         assert_eq!(find(&map, ALT | 0x32), Some((Act::LayoutN, 2)));
         assert_eq!(find(&map, ALT | SHIFT | 0xBD), Some((Act::SplitH, 0)));
         assert_eq!(find(&map, CTRL | 0x30), None);
+        assert_eq!(find(&map, CTRL | ALT | 0x20), Some((Act::Spotlight, 0)));
         assert_eq!(find(&map, ALT | 0x35), None, "layouts stop at 4");
+    }
+
+    #[test]
+    fn global_key_needs_ctrl_or_alt() {
+        assert!(global_ok(CTRL | ALT | 0x20) && global_ok(ALT | 0x20));
+        assert!(!global_ok(0x08) && !global_ok(SHIFT | 0x41) && !global_ok(0));
+        // a session saved before the action existed keeps its default key
+        assert_eq!(names(&load(&[("tree".into(), 0, 0)]), Act::Spotlight), "Ctrl+Alt+Space");
     }
 
     #[test]
