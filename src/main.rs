@@ -9,6 +9,7 @@ mod everything;
 mod i18n;
 mod keys;
 mod layout;
+mod net;
 mod session;
 mod theme;
 
@@ -55,8 +56,12 @@ const WM_APP_NAV: u32 = WM_APP + 1;
 const WM_APP_TREE: u32 = WM_APP + 2;
 /// the shell says Quick access changed
 const WM_APP_QUICK: u32 = WM_APP + 10;
+/// a direct search's results: wparam = its WALK number, lparam = a boxed net::Batch
+const WM_APP_WALK: u32 = WM_APP + 20;
 const EVERYTHING_REPLY: u32 = 0x4558;
 const EVERYTHING_REPLY_NET: u32 = 0x4559;
+/// most results one search shows
+const MAX_RESULTS: u32 = 500;
 const TIMER_QUERY: usize = 1;
 const TIMER_SELECT: usize = 2;
 const TIMER_DRIVES: usize = 3;
@@ -219,8 +224,17 @@ thread_local! {
     static ICON_XS: Cell<HFONT> = Cell::new(HFONT::default());
     /// pane address-row buttons
     static ICON_MD: Cell<HFONT> = Cell::new(HFONT::default());
-    /// Everything also indexes connected network and cloud drives.
+    /// Index the registered network and cloud folders, NET_DIRS.
     static EV_NET: Cell<bool> = const { Cell::new(true) };
+    static NET_DIRS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The network instance may be running with another folder list than ours.
+    static NET_STALE: Cell<bool> = const { Cell::new(true) };
+    /// Drive letters mounted since TIMER_DRIVES was set, as a bit mask.
+    static DRIVES: Cell<u32> = const { Cell::new(0) };
+    /// The last query did not get the network index, which was not ready; asked again once it is.
+    static NET_MISSED: Cell<bool> = const { Cell::new(false) };
+    /// Query of the direct search whose results are shown; empty when Everything answers.
+    static WALK_Q: RefCell<String> = const { RefCell::new(String::new()) };
     /// the user's "Animations" setting
     static MOTION: Cell<bool> = const { Cell::new(true) };
     /// keys of each keys::ACTS action
@@ -261,6 +275,9 @@ thread_local! {
     /// shell view hosts whose drawing is held while they navigate
     static FROZEN: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
 }
+
+/// Number of the current direct search; a search thread stops once it has changed.
+static WALK: AtomicUsize = AtomicUsize::new(0);
 
 /// Screen text in the chosen language.
 fn tr(t: T) -> &'static str {
@@ -2137,6 +2154,9 @@ fn toggle_search(force_on: bool) {
             let _ = SetFocus(Some(q));
         }
         send(q, EM_SETSEL, 0, -1);
+        rerun_scoped();
+    } else {
+        stop_walk();
     }
 }
 
@@ -2619,38 +2639,45 @@ fn wstr(b: &[u16]) -> String {
     String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())])
 }
 
-/// Drives Everything does not index on its own: mapped network drives and local volumes
-/// that are not NTFS/ReFS (cloud drives). Returns ("Z:", where it points).
-fn extra_drives() -> Vec<(String, String)> {
+/// "Z:" for a drive Everything does not index on its own: a mapped network drive or a local
+/// volume that is not NTFS/ReFS (cloud drives).
+fn is_extra_drive(d: &str) -> bool {
     const DRIVE_FIXED: u32 = 3;
     const DRIVE_REMOTE: u32 = 4;
+    let root = HSTRING::from(format!("{d}\\"));
+    match unsafe { GetDriveTypeW(&root) } {
+        DRIVE_REMOTE => true,
+        DRIVE_FIXED => {
+            let mut fs = [0u16; 32];
+            let ok = unsafe { GetVolumeInformationW(&root, None, None, None, None, Some(&mut fs)) }.is_ok();
+            ok && !matches!(wstr(&fs).as_str(), "NTFS" | "ReFS")
+        }
+        _ => false,
+    }
+}
+
+fn extra_drives() -> Vec<String> {
     let mask = unsafe { GetLogicalDrives() };
-    (0..26u8)
-        .filter(|i| mask & (1 << i) != 0)
-        .filter_map(|i| {
-            let d = format!("{}:", (b'A' + i) as char);
-            let root = HSTRING::from(format!("{d}\\"));
-            match unsafe { GetDriveTypeW(&root) } {
-                DRIVE_REMOTE => {
-                    let mut buf = [0u16; 520];
-                    let mut n = buf.len() as u32;
-                    let ok = unsafe { WNetGetConnectionW(&HSTRING::from(d.as_str()), Some(PWSTR(buf.as_mut_ptr())), &mut n) };
-                    Some((d, if ok == NO_ERROR { wstr(&buf) } else { tr(T::NetDrive).into() }))
-                }
-                DRIVE_FIXED => {
-                    let (mut name, mut fs) = ([0u16; 64], [0u16; 32]);
-                    unsafe { GetVolumeInformationW(&root, Some(&mut name), None, None, None, Some(&mut fs)).ok()? };
-                    let fs = wstr(&fs);
-                    (!matches!(fs.as_str(), "NTFS" | "ReFS")).then(|| (d, format!("{} ({fs})", wstr(&name))))
-                }
-                _ => None,
-            }
-        })
-        .collect()
+    let all = (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| format!("{}:", (b'A' + i) as char));
+    all.filter(|d| is_extra_drive(d)).collect()
+}
+
+/// A mapped drive path as \\server\share\…; any other path unchanged.
+fn unc(path: &str) -> String {
+    let Some((drive, rest)) = path.split_at_checked(2).filter(|p| p.0.ends_with(':')) else { return path.into() };
+    let mut buf = [0u16; 520];
+    let mut n = buf.len() as u32;
+    let r = unsafe { WNetGetConnectionW(&HSTRING::from(drive), Some(PWSTR(buf.as_mut_ptr())), &mut n) };
+    if r == NO_ERROR { wstr(&buf) + rest } else { path.into() }
+}
+
+/// A folder this PC's own index does not hold.
+fn is_net(dir: &str) -> bool {
+    net::is_share(dir) || dir.get(..2).is_some_and(|d| d.ends_with(':') && is_extra_drive(d))
 }
 
 /// A bundled Everything process. `Local` indexes this PC's NTFS/ReFS volumes, `Net` only the
-/// network and cloud drives, so a slow network scan never holds up local search.
+/// registered network and cloud folders, so a slow network scan never holds up local search.
 #[derive(Clone, Copy, PartialEq)]
 enum Ev {
     Local,
@@ -2668,8 +2695,7 @@ impl Ev {
     }
 }
 
-/// Starts a bundled Everything hidden. Its folder list is written first, so it follows
-/// the drives connected right now.
+/// Starts a bundled Everything hidden, after writing its folder list.
 fn start_everything(ev: Ev) -> bool {
     let (Some(exe), Some(ini), Some(db)) = (everything_exe(), ev.file("ini"), ev.file("db")) else { return false };
     if ini.parent().is_some_and(|d| std::fs::create_dir_all(d).is_err()) {
@@ -2701,16 +2727,16 @@ fn stop_everything(ev: Ev) {
     }
 }
 
-/// Ends the network instance. Everything defers "-exit" while it is still scanning,
-/// so after `wait_ms` the process is ended; its unfinished index is rebuilt on the next start.
-fn end_net(wait_ms: u32) {
+/// Ends the network instance. Everything answers "-exit" only after a running scan, and sometimes
+/// not at all while it watches a share, so it is ended soon after; a finished index is saved already (EV_SAVE).
+fn end_net() {
     unsafe {
-        if let Ok(h) = FindWindowW(&HSTRING::from(everything::NET_CLASS), None) {
+        if let Some(h) = find_class(everything::NET_CLASS) {
             let mut pid = 0;
             GetWindowThreadProcessId(h, Some(&mut pid));
             if let Ok(proc) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) {
                 stop_everything(Ev::Net);
-                if WaitForSingleObject(proc, wait_ms) != WAIT_OBJECT_0 {
+                if WaitForSingleObject(proc, 500) != WAIT_OBJECT_0 {
                     let _ = TerminateProcess(proc, 1);
                     WaitForSingleObject(proc, 2000);
                 }
@@ -2721,39 +2747,107 @@ fn end_net(wait_ms: u32) {
     NET_SINCE.set(None);
 }
 
-/// Folders the network instance indexes: every extra drive, or none when the option is off.
-fn net_folders() -> Vec<String> {
-    if EV_NET.get() { extra_drives().into_iter().map(|(d, _)| format!("{d}\\")).collect() } else { vec![] }
+/// After the last explite window closed: lets a running network scan finish, so its index is kept.
+/// shortcut: a scan still running after 10 minutes is dropped and starts over next time (some NAS shares
+/// stall it for good); split the folder list over several runs if people register folders that large.
+fn finish_net() {
+    let start = std::time::Instant::now();
+    let scanning = || ev_running(everything::NET_CLASS) && net_indexing() && start.elapsed().as_secs() < 600;
+    let reopened = || find_class("ExpliteMain").is_some();
+    while scanning() && !reopened() {
+        unsafe {
+            // COM's hidden windows still have to answer system broadcasts
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    // another explite window goes on using it
+    if !reopened() {
+        net_ipc(EV_SAVE, 10_000);
+        end_net();
+    }
 }
 
-/// Keeps the network instance in step with the drives connected now: starts it, restarts it
-/// with a new list, or stops it. Its ini holds the list it runs with (written back on exit).
+/// Everything IPC command: write the index file now. It is otherwise written only on a clean exit.
+const EV_SAVE: usize = 407;
+
+/// Sends the network instance an IPC command; None when it does not answer in time.
+fn net_ipc(cmd: usize, wait_ms: u32) -> Option<usize> {
+    let h = find_class(everything::NET_CLASS)?;
+    let mut r = 0usize;
+    let flags = SMTO_ABORTIFHUNG | SMTO_BLOCK;
+    let ok = unsafe { SendMessageTimeoutW(h, WM_USER, WPARAM(cmd), LPARAM(0), flags, wait_ms, Some(&mut r)) };
+    (ok.0 != 0).then_some(r)
+}
+
+/// Folders the network instance indexes: the registered ones, or none when the option is off.
+fn net_folders() -> Vec<String> {
+    if EV_NET.get() { NET_DIRS.with_borrow(Vec::clone) } else { vec![] }
+}
+
+/// Starts the network instance when it is needed. With NET_STALE set it also restarts or stops one
+/// that runs with another list; its ini holds the list it runs with (written back on exit).
+/// Only then, or two explite windows with different lists would keep restarting it.
 fn sync_net() {
     let want = net_folders();
     let line = |t: &str| t.lines().find(|l| l.starts_with("folders=")).unwrap_or("folders=").to_string();
     if ev_running(everything::NET_CLASS) {
+        if !NET_STALE.take() {
+            return;
+        }
         let cur = Ev::Net.file("ini").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
         if line(&cur) == line(&everything::set_folders("", &want)) {
             return;
         }
-        end_net(3000);
+        end_net();
     } else if NET_SINCE.get().is_some_and(|t| t.elapsed().as_secs() < 30) {
         return; // started a moment ago; its window is not up yet
     }
+    NET_STALE.set(false);
     if !want.is_empty() {
         start_everything(Ev::Net);
     }
 }
 
-/// Re-indexes after a drive was connected or removed; a stopped instance waits for the next search.
-fn check_drives() {
-    if ev_running(everything::NET_CLASS) {
-        sync_net();
+/// Puts a changed folder list to use.
+fn net_changed() {
+    NET_STALE.set(true);
+    sync_net();
+}
+
+fn add_net_dirs(dirs: &[String]) {
+    NET_DIRS.with_borrow_mut(|list| dirs.iter().for_each(|d| net::register(list, d, unc)));
+    EV_NET.set(true);
+    net_changed();
+}
+
+/// The system's folder picker.
+fn pick_folder(owner: HWND) -> Option<String> {
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dlg.SetOptions(dlg.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        dlg.Show(Some(owner)).ok()?;
+        let name = dlg.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as _));
+        path
+    }
+}
+
+/// Everything does not notice a registered folder that was offline when it started, so a drive
+/// that comes back has it rescan its folders (IPC 406). `mask` has bit 0 for A:.
+fn drives_arrived(mask: u32) {
+    let on = |d: &String| d.as_bytes()[0].to_ascii_uppercase().checked_sub(b'A').is_some_and(|i| i < 26 && mask & (1 << i) != 0);
+    if net_folders().iter().any(on) {
+        net_ipc(406, 200);
     }
 }
 
 fn send_query(ev: HWND, host: HWND, reply: u32, q: &str) -> bool {
-    let buf = everything::build_query(host.0 as usize as u32, reply, q, 500);
+    let buf = everything::build_query(host.0 as usize as u32, reply, q, MAX_RESULTS);
     let cds = COPYDATASTRUCT { dwData: everything::COPYDATA_QUERY2W, cbData: buf.len() as u32, lpData: buf.as_ptr() as *mut _ };
     // An Everything that is busy (finishing a scan before it exits) must not hang explite.
     let mut ok = 0usize;
@@ -2774,22 +2868,26 @@ fn send_query(ev: HWND, host: HWND, reply: u32, q: &str) -> bool {
 /// The network instance is starting, or its index is not built yet
 /// (Everything IPC 401 = "is the database loaded", 402 = "is the database busy").
 fn net_indexing() -> bool {
-    let Some(h) = find_class(everything::NET_CLASS) else {
+    if !ev_running(everything::NET_CLASS) {
         return NET_SINCE.get().is_some_and(|t| t.elapsed().as_secs() < 30);
-    };
+    }
     // A hung window (stuck in its scan) answers nothing: that counts as indexing too.
-    let ask = |w: usize| {
-        let mut r = 0usize;
-        let ok = unsafe { SendMessageTimeoutW(h, WM_USER, WPARAM(w), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, Some(&mut r)) };
-        (ok.0 != 0).then_some(r)
-    };
-    ask(401).is_none_or(|loaded| loaded == 0) || ask(402).is_some_and(|busy| busy != 0)
+    net_ipc(401, 50).is_none_or(|loaded| loaded == 0) || net_ipc(402, 50).is_some_and(|busy| busy != 0)
 }
 
 /// Updates the indexing state and runs the spinner only while it is on.
 fn check_indexing() {
     let on = net_indexing();
     let Some((main, changed)) = app(|a| (a.main, std::mem::replace(&mut a.indexing, on) != on)) else { return };
+    if let Some(net) = find_class(everything::NET_CLASS).filter(|_| !on) {
+        // NET_SINCE: a small index can be ready before it was ever seen being built
+        if NET_SINCE.take().is_some() || changed {
+            let _ = unsafe { PostMessageW(Some(net), WM_USER, WPARAM(EV_SAVE), LPARAM(0)) };
+        }
+        if NET_MISSED.take() && app(|a| a.show_search) == Some(true) {
+            run_query();
+        }
+    }
     if !changed {
         return;
     }
@@ -2819,7 +2917,20 @@ fn run_query() {
     let text = get_text(query);
     let opts = FILTER.with_borrow(|f| f.opts);
     let scope = if opts.here { pane_folder() } else { None };
-    let q = FILTER.with_borrow(|f| everything::compose(&text, opts, scope.as_deref(), f.folder, &f.exts()));
+    let compose = |dir: Option<&str>| FILTER.with_borrow(|f| everything::compose(&text, opts, dir, f.folder, &f.exts()));
+    let q = compose(scope.as_deref());
+    // a network folder the index does not hold (or not yet) is searched directly
+    let net_dir = scope.as_deref().filter(|d| !q.is_empty() && is_net(d));
+    let indexed = net_dir.and_then(|d| net::indexed_as(d, &net_folders(), unc));
+    sync_net();
+    if let Some(dir) = net_dir.filter(|_| indexed.is_none() || net_indexing()) {
+        NET_MISSED.set(indexed.is_some());
+        if WALK_Q.with_borrow(|w| *w != q) {
+            start_walk(host, dir, &text, opts, q);
+        }
+        return;
+    }
+    stop_walk();
     PARTS.with_borrow_mut(|p| p[1].clear());
     if q.is_empty() {
         send(list, LVM_DELETEALLITEMS, 0, 0);
@@ -2828,8 +2939,9 @@ fn run_query() {
         set_text(status, "");
         return;
     }
-    sync_net();
-    let pending = find_class(everything::NET_CLASS).is_some_and(|net| send_query(net, host, EVERYTHING_REPLY_NET, &q));
+    let net_q = indexed.map_or(q.clone(), |d| compose(Some(&d)));
+    let pending = find_class(everything::NET_CLASS).is_some_and(|net| send_query(net, host, EVERYTHING_REPLY_NET, &net_q));
+    NET_MISSED.set(!net_folders().is_empty() && (!pending || net_indexing()));
     app(|a| a.net_pending = pending);
     let Some(ev) = everything::WINDOW_CLASSES.iter().find_map(|c| find_class(c)) else {
         // Not running: start the bundled copy once, then poll until its window appears.
@@ -2854,8 +2966,94 @@ fn run_query() {
     }
 }
 
+fn stop_walk() {
+    WALK.fetch_add(1, Ordering::Relaxed);
+    WALK_Q.with_borrow_mut(String::clear);
+}
+
+/// Searches `dir` on a thread of its own; results arrive as WM_APP_WALK.
+fn start_walk(host: HWND, dir: &str, text: &str, opts: everything::Opts, q: String) {
+    let Some(list) = app(|a| a.search.list) else { return };
+    let id = WALK.fetch_add(1, Ordering::Relaxed) + 1;
+    WALK_Q.set(q);
+    send(list, LVM_DELETEALLITEMS, 0, 0);
+    RESULTS.with_borrow_mut(Vec::clear);
+    PARTS.with_borrow_mut(|p| p.iter_mut().for_each(Vec::clear));
+    show_walk(net::Batch::default());
+    let want = FILTER.with_borrow(|f| net::Want::new(text, opts, f.folder, f.exts()));
+    let (dir, to) = (dir.to_string(), host.0 as isize);
+    std::thread::spawn(move || {
+        net::walk(&dir, &want, MAX_RESULTS as usize, || WALK.load(Ordering::Relaxed) == id, |b| {
+            let b = Box::into_raw(Box::new(b));
+            unsafe {
+                if PostMessageW(Some(HWND(to as _)), WM_APP_WALK, WPARAM(id), LPARAM(b as isize)).is_err() {
+                    drop(Box::from_raw(b));
+                }
+            }
+        });
+    });
+}
+
+/// Adds a direct search's new results under the ones shown, keeping the selection and scroll place.
+fn show_walk(b: net::Batch) {
+    let Some((list, status, query)) = app(|a| (a.search.list, a.search.status, a.search.query)) else { return };
+    let shown = RESULTS.with_borrow(Vec::len);
+    if !b.items.is_empty() {
+        send(list, WM_SETREDRAW, 0, 0);
+        add_rows(list, shown, &b.items);
+        send(list, WM_SETREDRAW, 1, 0);
+    }
+    let n = shown + b.items.len();
+    RESULTS.with_borrow_mut(|r| r.extend(b.items));
+    let num = |t: T, n: usize| tr(t).replace("{n}", &n.to_string());
+    let mut line = if n < MAX_RESULTS as usize {
+        num(T::Count, n) + &num(if b.done { T::WalkDone } else { T::WalkOn }, b.folders)
+    } else {
+        // stopped at the limit, so there may be more
+        tr(T::Count).replace("{n}", &format!("{n}+"))
+    };
+    if b.unread > 0 {
+        line += &num(T::WalkUnread, b.unread);
+    }
+    if net::Want::simplified(&get_text(query), FILTER.with_borrow(|f| f.opts)) {
+        line += tr(T::WalkPlain);
+    }
+    set_text(status, &(line + &inside_text()));
+}
+
+/// " · <folder> 안" for the status line, when only the pane's folder is searched.
+fn inside_text() -> String {
+    if !FILTER.with_borrow(|f| f.opts.here) {
+        return String::new();
+    }
+    match pane_folder() {
+        Some(p) => tr(T::InFolder).replace("{name}", p.trim_end_matches('\\').rsplit('\\').next().unwrap_or(&p)),
+        None => tr(T::AllNotFolder).into(),
+    }
+}
+
+fn add_rows(list: HWND, first: usize, items: &[everything::Item]) {
+    for (i, it) in items.iter().enumerate().map(|(i, it)| (first + i, it)) {
+        let mut name = wide(&it.name);
+        let item = LVITEMW {
+            mask: LVIF_TEXT | LVIF_IMAGE,
+            iItem: i as i32,
+            pszText: PWSTR(name.as_mut_ptr()),
+            iImage: icon_index(&it.name, it.folder),
+            ..Default::default()
+        };
+        send(list, LVM_INSERTITEMW, 0, &item as *const _ as isize);
+        let mut path = wide(&it.path);
+        let sub = LVITEMW { iSubItem: 1, pszText: PWSTR(path.as_mut_ptr()), ..Default::default() };
+        send(list, LVM_SETITEMTEXTW, i, &sub as *const _ as isize);
+    }
+}
+
 /// Stores one instance's reply (0 = this PC, 1 = network drives) and shows both together.
 fn show_results(src: usize, items: Vec<everything::Item>) {
+    if !WALK_Q.with_borrow(String::is_empty) {
+        return; // a late reply; a direct search has taken over since
+    }
     let Some((list, status, pending)) = app(|a| {
         if src == 1 {
             a.net_pending = false;
@@ -2872,31 +3070,10 @@ fn show_results(src: usize, items: Vec<everything::Item>) {
         PARTS.with_borrow(|p| p.concat()).into_iter().filter(|it| seen.insert(it.full().to_lowercase())).collect();
     send(list, WM_SETREDRAW, 0, 0);
     send(list, LVM_DELETEALLITEMS, 0, 0);
-    for (i, it) in items.iter().enumerate() {
-        let mut name = wide(&it.name);
-        let item = LVITEMW {
-            mask: LVIF_TEXT | LVIF_IMAGE,
-            iItem: i as i32,
-            pszText: PWSTR(name.as_mut_ptr()),
-            iImage: icon_index(&it.name, it.folder),
-            ..Default::default()
-        };
-        send(list, LVM_INSERTITEMW, 0, &item as *const _ as isize);
-        let mut path = wide(&it.path);
-        let sub = LVITEMW { iSubItem: 1, pszText: PWSTR(path.as_mut_ptr()), ..Default::default() };
-        send(list, LVM_SETITEMTEXTW, i, &sub as *const _ as isize);
-    }
+    add_rows(list, 0, &items);
     send(list, WM_SETREDRAW, 1, 0);
     let more = if pending { tr(T::NetWaiting) } else { "" };
-    let inside = if FILTER.with_borrow(|f| f.opts.here) {
-        match pane_folder() {
-            Some(p) => tr(T::InFolder).replace("{name}", p.trim_end_matches('\\').rsplit('\\').next().unwrap_or(&p)),
-            None => tr(T::AllNotFolder).into(),
-        }
-    } else {
-        String::new()
-    };
-    set_text(status, &format!("{}{inside}{more}", tr(T::Count).replace("{n}", &items.len().to_string())));
+    set_text(status, &format!("{}{}{more}", tr(T::Count).replace("{n}", &items.len().to_string()), inside_text()));
     RESULTS.with_borrow_mut(|r| *r = items);
 }
 
@@ -3006,6 +3183,7 @@ fn snapshot() -> Option<Session> {
             theme: theme().name.to_string(),
             lang: i18n::code(LANG.get()).into(),
             net: EV_NET.get(),
+            net_dirs: NET_DIRS.with_borrow(Vec::clone),
             filter: FILTER.with_borrow(|f| (f.folder, f.on.clone(), f.custom.clone())),
             intro: INTRO_SEEN.get(),
             motion: MOTION.get(),
@@ -3505,6 +3683,10 @@ enum SetHit {
     Theme(usize),
     Motion,
     Net,
+    /// × of a registered network folder
+    NetDel(usize),
+    NetAdd,
+    NetAddAll,
     Reindex,
     Lang(usize),
     /// (action, slot) key box, and the × that clears it
@@ -3520,8 +3702,6 @@ struct SetUi {
     /// clickable rectangles from the last paint
     hits: Vec<(SetHit, RECT)>,
     hover: Option<SetHit>,
-    /// extra drives found when the Everything page was opened
-    drives: Vec<(String, String)>,
     /// the window is invisible while its picture grows out of the settings button
     opening: bool,
     /// selection highlights of the page list [0] and of the page's rows [1]: where each started
@@ -3687,7 +3867,6 @@ fn open_settings() {
         SET.with_borrow_mut(|s| {
             s.hwnd = hwnd;
             s.hover = None;
-            s.drives = if s.page == 1 { extra_drives() } else { vec![] };
             s.opening = false;
             s.slide = [None, None];
         });
@@ -3716,7 +3895,7 @@ fn open_settings() {
 
 fn paint_settings(dc: HDC, rc: RECT) {
     let t = theme();
-    let (page, hover, drives, capture, scroll) = SET.with_borrow(|s| (s.page, s.hover, s.drives.clone(), s.capture, s.scroll));
+    let (page, hover, capture, scroll) = SET.with_borrow(|s| (s.page, s.hover, s.capture, s.scroll));
     let font = FONT.get();
     let mut hits = Vec::new();
     let side = s(176);
@@ -3881,36 +4060,47 @@ fn paint_settings(dc: HDC, rc: RECT) {
         }
         text(dc, RECT { left: r.left + s(38), ..r }, tr(T::NetToggle), t.fg, font, DT_LEFT);
         hits.push((SetHit::Net, r));
-        let notes = [
-            tr(T::NetNote1),
-            tr(T::NetNote2),
-        ];
-        for (i, n) in notes.iter().enumerate() {
-            text(dc, line(s(132) + i as i32 * s(20), s(20)), n, t.dim(), font, DT_LEFT | DT_END_ELLIPSIS);
-        }
+        let notes = format!("{} {}", tr(T::NetNote1), tr(T::NetNote2));
+        para(dc, RECT { left: x0, top: s(132), right: x1, bottom: s(188) }, &notes, t.dim(), font);
 
-        text(dc, line(s(188), s(24)), tr(T::DrivesNow), t.fg, font, DT_LEFT);
-        let mut y = s(214);
-        if drives.is_empty() {
-            text(dc, line(y, s(22)), tr(T::NoneFound), t.dim(), font, DT_LEFT);
-            y += s(22);
+        // registered folders scroll between their heading and the buttons kept at the bottom
+        text(dc, line(s(190), s(24)), tr(T::NetList), t.fg, font, DT_LEFT);
+        let dirs = NET_DIRS.with_borrow(Vec::clone);
+        let (top, bottom, row_h) = (s(216), rc.bottom - s(60), s(26));
+        let scroll = scroll.clamp(0, (dirs.len() as i32 * row_h - (bottom - top)).max(0));
+        SET.with_borrow_mut(|s| s.scroll = scroll);
+        if dirs.is_empty() {
+            text(dc, line(top, row_h), tr(T::NoneFound), t.dim(), font, DT_LEFT);
         }
-        for (d, what) in drives.iter().take(8) {
-            text(dc, line(y, s(22)), &format!("{d}    {what}"), t.dim(), font, DT_LEFT | DT_END_ELLIPSIS);
-            y += s(22);
+        unsafe {
+            let _ = IntersectClipRect(dc, x0, top, x1, bottom);
         }
-        let b = RECT { left: x0, top: y + s(14), right: x0 + s(150), bottom: y + s(46) };
-        round(dc, b, if hover == Some(SetHit::Reindex) { theme::mix(t.accent, 0x000000, 0.15) } else { t.accent });
-        text(dc, b, tr(T::Reindex), t.on_accent(), font, DT_CENTER);
-        hits.push((SetHit::Reindex, b));
-        text(
-            dc,
-            RECT { left: b.right + s(14), right: x1, ..b },
-            tr(T::ReindexWhen),
-            t.dim(),
-            font,
-            DT_LEFT | DT_END_ELLIPSIS,
-        );
+        for (i, d) in dirs.iter().enumerate() {
+            let r = line(top + i as i32 * row_h - scroll, row_h);
+            let x = RECT { left: r.right - s(24), top: r.top + s(3), right: r.right - s(4), bottom: r.bottom - s(3) };
+            if hover == Some(SetHit::NetDel(i)) {
+                round(dc, x, theme::mix(t.bg, t.fg, 0.14));
+            }
+            glyph(dc, x, G_CLOSE, t.dim(), ICON_SM.get());
+            text(dc, RECT { left: r.left + s(8), right: x.left - s(8), ..r }, d, t.fg, font, DT_LEFT | DT_PATH_ELLIPSIS);
+            if r.top >= top && r.bottom <= bottom {
+                hits.push((SetHit::NetDel(i), x));
+            }
+        }
+        unsafe {
+            let _ = SelectClipRgn(dc, None);
+        }
+        let mut left = x0;
+        for (hit, label, w) in
+            [(SetHit::NetAdd, T::NetAdd, 124), (SetHit::NetAddAll, T::NetAddAll, 196), (SetHit::Reindex, T::Reindex, 132)]
+        {
+            let b = RECT { left, top: rc.bottom - s(48), right: left + s(w), bottom: rc.bottom - s(16) };
+            round(dc, b, if hover == Some(hit) { theme::mix(t.accent, 0x000000, 0.15) } else { t.accent });
+            let label_rc = RECT { left: b.left + s(6), right: b.right - s(6), ..b };
+            text(dc, label_rc, tr(label), t.on_accent(), font, DT_CENTER | DT_END_ELLIPSIS);
+            hits.push((hit, b));
+            left = b.right + s(8);
+        }
     }
     SET.with_borrow_mut(|s| s.hits = hits);
 }
@@ -4023,7 +4213,6 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                             s.slide[1] = None;
                             s.scroll = 0;
                             s.page = i;
-                            s.drives = if i == 1 { extra_drives() } else { vec![] };
                         })
                     }
                     Some(SetHit::Theme(i)) => {
@@ -4037,11 +4226,25 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     Some(SetHit::Motion) => MOTION.set(!MOTION.get()),
                     Some(SetHit::Net) => {
                         EV_NET.set(!EV_NET.get());
-                        sync_net();
+                        net_changed();
+                    }
+                    Some(SetHit::NetDel(i)) => {
+                        NET_DIRS.with_borrow_mut(|l| drop(l.remove(i)));
+                        net_changed();
+                    }
+                    Some(SetHit::NetAdd) => {
+                        if let Some(d) = pick_folder(hwnd) {
+                            add_net_dirs(&[d]);
+                        }
+                    }
+                    Some(SetHit::NetAddAll) => {
+                        add_net_dirs(&extra_drives().into_iter().map(|d| d + "\\").collect::<Vec<_>>());
                     }
                     Some(SetHit::Reindex) => {
-                        SET.with_borrow_mut(|s| s.drives = extra_drives());
-                        end_net(3000);
+                        end_net();
+                        if let Some(db) = Ev::Net.file("db") {
+                            let _ = std::fs::remove_file(db);
+                        }
                         sync_net();
                     }
                     None => {}
@@ -4787,22 +4990,18 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 try_pending_select();
                 rerun_scoped();
             }
-            // a drive was mounted or removed (mapped network drives and cloud drives included)
-            WM_DEVICECHANGE if matches!(wp.0, 0x8000 | 0x8004) => {
-                SetTimer(Some(hwnd), TIMER_DRIVES, 2000, None);
+            // a drive was mounted (mapped network drives and cloud drives included)
+            WM_DEVICECHANGE if wp.0 == 0x8000 && lp.0 != 0 => {
+                // DEV_BROADCAST_VOLUME: size, type (2 = volume), reserved, drive letters
+                let d = std::slice::from_raw_parts(lp.0 as *const u32, 4);
+                if d[1] == 2 {
+                    DRIVES.set(DRIVES.get() | d[3]);
+                    SetTimer(Some(hwnd), TIMER_DRIVES, 2000, None);
+                }
             }
             WM_TIMER if wp.0 == TIMER_DRIVES => {
                 let _ = KillTimer(Some(hwnd), TIMER_DRIVES);
-                check_drives();
-                let set = SET.with_borrow_mut(|s| {
-                    if s.page == 1 {
-                        s.drives = extra_drives();
-                    }
-                    s.hwnd
-                });
-                if !set.is_invalid() {
-                    invalidate(set);
-                }
+                drives_arrived(DRIVES.take());
             }
             WM_TIMER if wp.0 == TIMER_INDEX => check_indexing(),
             WM_TIMER if wp.0 == TIMER_ANIM => {
@@ -4867,13 +5066,11 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
             }
             WM_DESTROY => {
+                stop_walk();
                 if let Some(a) = APP.take() {
                     if a.ev_started {
                         stop_everything(Ev::Local);
                     }
-                    // shortcut: a network scan still running is ended with explite (some NAS shares stall
-                    // Everything's scan, which would leave it running for good); its index is rebuilt next time.
-                    end_net(500);
                     let _ = a.tree.TreeUnadvise(a.tree_cookie);
                     let _ = a.tree.RemoveAllRoots();
                     for p in a.panes {
@@ -5050,6 +5247,13 @@ extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     return LRESULT(1);
                 }
             }
+            WM_APP_WALK => {
+                let b = Box::from_raw(lp.0 as *mut net::Batch);
+                if wp.0 == WALK.load(Ordering::Relaxed) {
+                    show_walk(*b);
+                }
+                return LRESULT(0);
+            }
             WM_NOTIFY => {
                 let hdr = &*(lp.0 as *const NMHDR);
                 if hdr.code == LVN_ITEMACTIVATE {
@@ -5096,6 +5300,7 @@ fn default_session() -> Session {
         theme: String::new(),
         lang: String::new(),
         net: true,
+        net_dirs: vec![],
         filter: (false, vec![], vec![]),
         intro: false,
         motion: true,
@@ -5165,6 +5370,7 @@ fn main() -> Result<()> {
         // first run: the Windows display language
         LANG.set(i18n::from_code(&ses.lang).unwrap_or_else(|| i18n::from_langid(GetUserDefaultUILanguage())));
         EV_NET.set(ses.net);
+        NET_DIRS.set(ses.net_dirs);
         MOTION.set(ses.motion);
         KEYS.set(keys::load(&ses.keys));
         // keys end up in the Everything query, so only well-formed extensions are kept
@@ -5298,6 +5504,7 @@ fn main() -> Result<()> {
             DispatchMessageW(&msg);
         }
         comp::shutdown();
+        finish_net();
     }
     Ok(())
 }
