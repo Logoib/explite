@@ -96,6 +96,7 @@ const G_ADD: char = '\u{E710}';
 const G_CHECK: char = '\u{E73E}';
 const G_HELP: char = '\u{E897}';
 const G_SYNC: char = '\u{E895}';
+const G_STAR: char = '\u{E735}';
 
 // ---------- small Win32 helpers ----------
 
@@ -1567,6 +1568,9 @@ fn create_tree(main: HWND) -> Result<(HWND, INameSpaceTreeControl, HWND, HWND, u
         let hwnd = tree.cast::<IOleWindow>()?.GetWindow()?;
         let tv = FindWindowExW(Some(hwnd), None, w!("SysTreeView32"), None).unwrap_or(hwnd);
         show_quick(&tree, tv);
+        if let Ok(parent) = GetParent(tv) {
+            let _ = SetWindowSubclass(parent, Some(draw_star), 1, 0);
+        }
         if let Ok(pidl) = quick_access().and_then(|q| SHGetIDListFromObject(&q)) {
             let e = SHChangeNotifyEntry { pidl, fRecursive: FALSE };
             // pinning and unpinning arrive as an "extended event" on the Home folder
@@ -1634,22 +1638,47 @@ fn show_quick(tree: &INameSpaceTreeControl, tv: HWND) {
     name_quick(tv);
 }
 
-/// The shell shows the folder as "Home" with a house; the tree's first row says Favorites in the
-/// chosen language, with Windows' yellow star.
+/// The shell shows the folder as "Home"; the tree's first row says Favorites in the chosen language.
 fn name_quick(tv: HWND) {
     if QUICK.with_borrow(Option::is_none) {
         return; // the first row is the desktop
     }
     let mut name = wide(tr(T::Favorites));
     let root = HTREEITEM(send(tv, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0));
-    let mut item = TVITEMW { mask: TVIF_TEXT, hItem: root, pszText: PWSTR(name.as_mut_ptr()), ..Default::default() };
-    // the tree draws from the system image list, where this puts the star
-    let star = unsafe { Shell_GetCachedImageIndexW(w!("imageres.dll"), -1024, 0) };
-    if star >= 0 {
-        item.mask |= TVIF_IMAGE | TVIF_SELECTEDIMAGE;
-        (item.iImage, item.iSelectedImage) = (star, star);
-    }
+    let item = TVITEMW { mask: TVIF_TEXT, hItem: root, pszText: PWSTR(name.as_mut_ptr()), ..Default::default() };
     send(tv, TVM_SETITEMW, 0, &item as *const _ as isize);
+}
+
+/// Draws Favorites' yellow star in place of the row's icon. An index into the shell's image list is not
+/// enough: the tree shows another image while the row is open, and none until the shell has loaded it.
+unsafe extern "system" fn draw_star(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    unsafe {
+        let r = DefSubclassProc(h, msg, wp, lp);
+        if msg != WM_NOTIFY || (*(lp.0 as *const NMHDR)).code != NM_CUSTOMDRAW || QUICK.with_borrow(Option::is_none) {
+            return r;
+        }
+        let cd = &*(lp.0 as *const NMCUSTOMDRAW);
+        if cd.dwDrawStage == CDDS_PREPAINT {
+            return LRESULT(r.0 | CDRF_NOTIFYITEMDRAW as isize);
+        }
+        let tv = cd.hdr.hwndFrom;
+        let root = send(tv, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0);
+        if cd.dwItemSpec as isize != root {
+            return r;
+        }
+        if cd.dwDrawStage == CDDS_ITEMPREPAINT {
+            return LRESULT(r.0 | (TVCDRF_NOIMAGES | CDRF_NOTIFYPOSTPAINT) as isize);
+        }
+        if cd.dwDrawStage == CDDS_ITEMPOSTPAINT {
+            // TVM_GETITEMRECT takes the row in the rectangle it fills
+            let mut rc = RECT::default();
+            *(&mut rc as *mut _ as *mut isize) = root;
+            if send(tv, TVM_GETITEMRECT, 1, &mut rc as *mut _ as isize) != 0 {
+                glyph(cd.hdc, RECT { left: rc.left - s(19), right: rc.left - s(3), ..rc }, G_STAR, 0xFFB900, ICON.get());
+            }
+        }
+        r
+    }
 }
 
 fn create_tips(main: HWND) -> HWND {
