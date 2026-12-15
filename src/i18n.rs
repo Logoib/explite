@@ -78,6 +78,7 @@ table! {
     TipMax => ["최대화 / 이전 크기", "Maximize / Restore", "最大化 / 元のサイズに戻す", "最大化 / 还原", "最大化 / 還原", "Agrandir / Restaurer", "Maximieren / Wiederherstellen", "Maximizar / Restaurar", "Ingrandisci / Ripristina"],
     TipClose => ["닫기", "Close", "閉じる", "关闭", "關閉", "Fermer", "Schließen", "Cerrar", "Chiudi"],
     TipTree => ["폴더 트리", "Folder tree", "フォルダー ツリー", "文件夹树", "資料夾樹", "Arborescence", "Ordnerbaum", "Árbol de carpetas", "Albero cartelle"],
+    Favorites => ["즐겨찾기", "Favorites", "お気に入り", "收藏夹", "我的最愛", "Favoris", "Favoriten", "Favoritos", "Preferiti"],
     TipHelp => ["기능 둘러보기", "Feature tour", "機能ツアー", "功能导览", "功能導覽", "Visite guidée", "Funktionstour", "Recorrido guiado", "Tour guidato"],
 
     CueSearch => ["파일 검색", "Search files", "ファイルを検索", "搜索文件", "搜尋檔案", "Rechercher des fichiers", "Dateien suchen", "Buscar archivos", "Cerca file"],

@@ -22,6 +22,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+use windows::Win32::Storage::EnhancedStorage::PKEY_Home_IsPinned;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
     FindFirstChangeNotificationW, FindNextChangeNotification, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
@@ -48,8 +49,12 @@ use session::{PaneS, Session, TabS};
 
 const MAX_PANES: usize = 4;
 const THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+/// Explorer's Home (Quick access): pinned folders in the user's order, plus recent and often-used items.
+const QUICK_ACCESS: &str = "::{679F85CB-0220-4080-B29B-5540CC05AAB6}";
 const WM_APP_NAV: u32 = WM_APP + 1;
 const WM_APP_TREE: u32 = WM_APP + 2;
+/// the shell says Quick access changed
+const WM_APP_QUICK: u32 = WM_APP + 10;
 const EVERYTHING_REPLY: u32 = 0x4558;
 const EVERYTHING_REPLY_NET: u32 = 0x4559;
 const TIMER_QUERY: usize = 1;
@@ -63,6 +68,8 @@ const TIMER_SPIN: usize = 5;
 const TIMER_ANIM: usize = 6;
 /// frames of the layout buttons' sliding highlight
 const TIMER_PILL: usize = 7;
+/// Quick access changed a moment ago
+const TIMER_QUICK: usize = 10;
 const ID_OPEN: u16 = 203;
 
 // Segoe Fluent Icons / Segoe MDL2 Assets code points.
@@ -224,12 +231,17 @@ thread_local! {
     static INTRO_SEEN: Cell<bool> = const { Cell::new(false) };
     /// tour page title
     static TITLE: Cell<HFONT> = Cell::new(HFONT::default());
+    /// [big, small] icons of the main window and of the settings window
+    static LOGO: Cell<[HICON; 2]> = Cell::new([HICON::default(); 2]);
+    static GEAR: Cell<[HICON; 2]> = Cell::new([HICON::default(); 2]);
     static THEME: Cell<usize> = const { Cell::new(0) };
     static LANG: Cell<i18n::Lang> = const { Cell::new(i18n::Lang::Ko) };
     /// (input background, sidebar background) brushes for WM_CTLCOLOR*.
     static BRUSHES: Cell<(HBRUSH, HBRUSH)> = Cell::new((HBRUSH::default(), HBRUSH::default()));
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static TREE_SEL: RefCell<Option<IShellItem>> = const { RefCell::new(None) };
+    /// Pinned folders the tree shows now.
+    static QUICK: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     /// Folder last selected in the tree to follow the active tab.
     static TREE_AT: RefCell<String> = const { RefCell::new(String::new()) };
     static RESULTS: RefCell<Vec<everything::Item>> = const { RefCell::new(Vec::new()) };
@@ -442,30 +454,73 @@ fn dwm_theme(h: HWND) {
 
 /// Taskbar / Alt-Tab icon drawn in the current theme's colours.
 fn set_logo(h: HWND) {
+    set_icon(h, &LOGO, |n| theme().logo(n));
+}
+
+/// Settings window icon: the toolbar's gear in the theme's text colour.
+fn set_gear(h: HWND) {
+    set_icon(h, &GEAR, gear);
+}
+
+/// The gear as n×n ARGB rows top-down: drawn white on black, its brightness becomes the alpha.
+fn gear(n: usize) -> Vec<u32> {
+    let mut px = vec![0u32; n * n];
     unsafe {
-        for (which, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+        let mut lf = LOGFONTW::default();
+        GetObjectW(ICON.get().into(), size_of::<LOGFONTW>() as i32, Some(&mut lf as *mut _ as _));
+        lf.lfHeight = -(n as i32);
+        lf.lfQuality = ANTIALIASED_QUALITY; // ClearType has no single alpha per pixel
+        let font = CreateFontIndirectW(&lf);
+        let dc = CreateCompatibleDC(None);
+        let mut bits = std::ptr::null_mut();
+        if let Ok(bmp) = CreateDIBSection(None, &argb_info(n), DIB_RGB_COLORS, &mut bits, None, 0) {
+            let old = SelectObject(dc, bmp.into());
+            glyph(dc, RECT { left: 0, top: 0, right: n as i32, bottom: n as i32 }, G_SETTINGS, 0xFFFFFF, font);
+            let _ = GdiFlush();
+            std::ptr::copy_nonoverlapping(bits as *const u32, px.as_mut_ptr(), px.len());
+            SelectObject(dc, old);
+            let _ = DeleteObject(bmp.into());
+        }
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(font.into());
+    }
+    let fg = theme().fg;
+    px.iter().map(|p| (p & 0xff) << 24 | fg).collect()
+}
+
+/// An n×n top-down 32-bit bitmap.
+fn argb_info(n: usize) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: n as i32,
+            biHeight: -(n as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Gives a window `draw`'s picture as its icons; `made` keeps them so the previous ones can be freed.
+fn set_icon(h: HWND, made: &'static std::thread::LocalKey<Cell<[HICON; 2]>>, draw: impl Fn(usize) -> Vec<u32>) {
+    unsafe {
+        for (i, (which, metric)) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)].into_iter().enumerate() {
             let n = GetSystemMetricsForDpi(metric, DPI.get() as u32).max(16) as usize;
-            let px = theme().logo(n);
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: n as i32,
-                    biHeight: -(n as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
+            let px = draw(n);
             let mut bits = std::ptr::null_mut();
-            let Ok(color) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else { continue };
+            let Ok(color) = CreateDIBSection(None, &argb_info(n), DIB_RGB_COLORS, &mut bits, None, 0) else { continue };
             std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
             let mask = CreateBitmap(n as i32, n as i32, 1, 1, None);
             let info = ICONINFO { fIcon: TRUE, hbmMask: mask, hbmColor: color, ..Default::default() };
             if let Ok(icon) = CreateIconIndirect(&info) {
-                let old = send(h, WM_SETICON, which as usize, icon.0 as isize);
-                if old != 0 {
-                    let _ = DestroyIcon(HICON(old as _));
+                send(h, WM_SETICON, which as usize, icon.0 as isize);
+                let mut now = made.get();
+                let old = std::mem::replace(&mut now[i], icon);
+                made.set(now);
+                if !old.is_invalid() {
+                    let _ = DestroyIcon(old);
                 }
             }
             let _ = DeleteObject(color.into());
@@ -556,6 +611,10 @@ fn apply_theme(i: usize) {
     };
     dwm_theme(main);
     set_logo(main);
+    let set = SET.with_borrow(|s| s.hwnd);
+    if !set.is_invalid() {
+        set_gear(set);
+    }
     for w in [SET.with_borrow(|s| s.hwnd), INTRO_UI.with_borrow(|i| i.hwnd)] {
         if !w.is_invalid() {
             dwm_theme(w);
@@ -861,7 +920,9 @@ impl INameSpaceTreeControlEvents_Impl for TreeEvents_Impl {
         Ok(())
     }
     fn OnSelectionChanged(&self, sel: Ref<IShellItemArray>) -> Result<()> {
-        if let Ok(item) = sel.ok().and_then(|a| unsafe { a.GetItemAt(0) }) {
+        if let Ok(item) = sel.ok().and_then(|a| unsafe { a.GetItemAt(0) })
+            && !is_quick(&item) // Favorites is only a group to fold, not a place to go
+        {
             TREE_SEL.with_borrow_mut(|t| *t = Some(item));
             unsafe {
                 let _ = PostMessageW(Some(HWND(self.notify as _)), WM_APP_TREE, WPARAM(0), LPARAM(0));
@@ -914,6 +975,29 @@ impl INameSpaceTreeControlEvents_Impl for TreeEvents_Impl {
     fn OnGetDefaultIconIndex(&self, _: Ref<IShellItem>, _: *mut i32, _: *mut i32) -> Result<()> {
         Err(E_NOTIMPL.into())
     }
+}
+
+/// Keeps the often-used folders that Explorer adds by itself out of the pinned ones.
+#[implement(IShellItemFilter)]
+struct PinnedOnly;
+
+impl IShellItemFilter_Impl for PinnedOnly_Impl {
+    fn IncludeItem(&self, item: Ref<IShellItem>) -> Result<()> {
+        if shown_in_quick(is_pinned(item.ok()?)) { Ok(()) } else { Err(S_FALSE.into()) }
+    }
+    fn GetEnumFlagsForItem(&self, _: Ref<IShellItem>) -> Result<u32> {
+        Ok(SHCONTF_FOLDERS.0 as u32)
+    }
+}
+
+fn is_pinned(item: &IShellItem) -> Option<bool> {
+    let item = item.cast::<IShellItem2>().ok()?;
+    unsafe { item.GetBool(&PKEY_Home_IsPinned) }.ok().map(|b| b.as_bool())
+}
+
+/// Folders below a pinned one have no pinned flag at all (None) and stay.
+fn shown_in_quick(pinned: Option<bool>) -> bool {
+    pinned != Some(false)
 }
 
 // ---------- state ----------
@@ -1427,8 +1511,90 @@ fn create_tree(main: HWND) -> Result<(HWND, INameSpaceTreeControl, HWND, HWND, u
         tree.AppendRoot(&desktop, SHCONTF_FOLDERS.0 as u32, NSTCRS_EXPANDED.0 as _, None)?;
         let hwnd = tree.cast::<IOleWindow>()?.GetWindow()?;
         let tv = FindWindowExW(Some(hwnd), None, w!("SysTreeView32"), None).unwrap_or(hwnd);
+        show_quick(&tree, tv);
+        if let Ok(pidl) = quick_access().and_then(|q| SHGetIDListFromObject(&q)) {
+            let e = SHChangeNotifyEntry { pidl, fRecursive: FALSE };
+            // pinning and unpinning arrive as an "extended event" on the Home folder
+            SHChangeNotifyRegister(main, SHCNRF_ShellLevel, SHCNE_EXTENDED_EVENT.0 as i32, WM_APP_QUICK, 1, &e);
+            CoTaskMemFree(Some(pidl as _));
+        }
         Ok((host, tree, hwnd, tv, cookie))
     }
+}
+
+fn quick_access() -> Result<IShellItem> {
+    unsafe { SHCreateItemFromParsingName(&HSTRING::from(format!("shell:{QUICK_ACCESS}")), None) }
+}
+
+/// Parsing name of a shell item: a path, or ::{...} for a virtual folder.
+fn parsing_name(item: &IShellItem) -> Result<String> {
+    unsafe {
+        let name = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)?;
+        let s = name.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(name.0 as _));
+        Ok(s)
+    }
+}
+
+fn is_quick(item: &IShellItem) -> bool {
+    parsing_name(item).is_ok_and(|n| n.eq_ignore_ascii_case(QUICK_ACCESS))
+}
+
+/// Paths of the folders pinned to Quick access, in Explorer's order.
+fn quick_pins(quick: &IShellItem) -> Result<Vec<String>> {
+    let mut pins = Vec::new();
+    unsafe {
+        let all: IEnumShellItems = quick.BindToHandler(None, &BHID_EnumItems)?;
+        let mut one = [None];
+        while all.Next(&mut one, None).is_ok() {
+            let Some(item) = one[0].take() else { break };
+            if is_pinned(&item) == Some(true) {
+                pins.push(parsing_name(&item)?);
+            }
+        }
+    }
+    Ok(pins)
+}
+
+/// Puts Favorites, with the pinned folders under it, above the desktop in the tree; again whenever
+/// they changed, because the tree control does not follow Quick access by itself.
+fn show_quick(tree: &INameSpaceTreeControl, tv: HWND) {
+    let Ok(quick) = quick_access() else { return };
+    let Ok(pins) = quick_pins(&quick) else { return };
+    if QUICK.with_borrow(|q| q.as_ref() != Some(&pins)) {
+        let st = NSTCIS_EXPANDED.0 as u32;
+        unsafe {
+            let open = QUICK.replace(Some(pins)).is_none() || tree.GetItemState(&quick, st).is_ok_and(|s| s & st != 0);
+            // a selected row that goes away hands its selection to a neighbour, and the tab would follow it
+            TREE_AT.with_borrow_mut(String::clear);
+            sync_tree();
+            let _ = tree.RemoveRoot(&quick);
+            let filter: IShellItemFilter = PinnedOnly.into();
+            let style = if open { NSTCRS_EXPANDED.0 } else { NSTCRS_VISIBLE.0 };
+            if tree.InsertRoot(0, &quick, SHCONTF_FOLDERS.0 as u32, style as _, &filter).is_err() {
+                QUICK.set(None);
+            }
+        }
+    }
+    name_quick(tv);
+}
+
+/// The shell shows the folder as "Home" with a house; the tree's first row says Favorites in the
+/// chosen language, with Windows' yellow star.
+fn name_quick(tv: HWND) {
+    if QUICK.with_borrow(Option::is_none) {
+        return; // the first row is the desktop
+    }
+    let mut name = wide(tr(T::Favorites));
+    let root = HTREEITEM(send(tv, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0));
+    let mut item = TVITEMW { mask: TVIF_TEXT, hItem: root, pszText: PWSTR(name.as_mut_ptr()), ..Default::default() };
+    // the tree draws from the system image list, where this puts the star
+    let star = unsafe { Shell_GetCachedImageIndexW(w!("imageres.dll"), -1024, 0) };
+    if star >= 0 {
+        item.mask |= TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+        (item.iImage, item.iSelectedImage) = (star, star);
+    }
+    send(tv, TVM_SETITEMW, 0, &item as *const _ as isize);
 }
 
 fn create_tips(main: HWND) -> HWND {
@@ -2918,6 +3084,7 @@ fn apply_lang(l: i18n::Lang) {
     set_cue(query, FILTER.with_borrow(|f| f.opts.here));
     send(ext, EM_SETCUEBANNER, 1, wide(tr(T::CueExt)).as_ptr() as isize);
     set_text(open, tr(T::OpenBtn));
+    app(|a| a.tree_tv).map(name_quick);
     let set = SET.with_borrow(|s| s.hwnd);
     if !set.is_invalid() {
         set_text(set, tr(T::SettingsTitle));
@@ -3507,6 +3674,7 @@ fn open_settings() {
             s.slide = [None, None];
         });
         dwm_theme(hwnd);
+        set_gear(hwnd);
         // our genie replaces the system's open/close zoom, and with animations off there is none
         let off = BOOL(1);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, 4);
@@ -4650,6 +4818,16 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     }
                 }
             }
+            // one pin can send several; the timer waits until they stop
+            WM_APP_QUICK => {
+                SetTimer(Some(hwnd), TIMER_QUICK, 300, None);
+            }
+            WM_TIMER if wp.0 == TIMER_QUICK => {
+                let _ = KillTimer(Some(hwnd), TIMER_QUICK);
+                if let Some((tree, tv)) = app(|a| (a.tree.clone(), a.tree_tv)) {
+                    show_quick(&tree, tv);
+                }
+            }
             WM_DPICHANGED => {
                 DPI.set((wp.0 & 0xffff) as i32);
                 refresh_fonts();
@@ -5112,6 +5290,13 @@ mod tests {
         assert_eq!(clean_ext("a|b"), None);
         assert_eq!(clean_ext("<x>"), None);
         assert_eq!(clean_ext(""), None);
+    }
+
+    #[test]
+    fn only_unpinned_quick_folders_are_hidden() {
+        assert!(shown_in_quick(Some(true)));
+        assert!(!shown_in_quick(Some(false)));
+        assert!(shown_in_quick(None));
     }
 
     #[test]
