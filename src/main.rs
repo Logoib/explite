@@ -3259,6 +3259,7 @@ fn snapshot() -> Option<Session> {
             intro: INTRO_SEEN.get(),
             motion: MOTION.get(),
             tray: tray::ON_CLOSE.get(),
+            tray_told: tray::TOLD.get(),
             opts: FILTER.with_borrow(|f| [f.opts.case, f.opts.word, f.opts.regex, f.opts.here]),
             keys: KEYS.with_borrow(|m| keys::save(m)),
             panes: a
@@ -5233,6 +5234,9 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER);
             }
             WM_CLOSE | WM_ENDSESSION => {
+                if msg == WM_CLOSE {
+                    tray::tell_once(hwnd);
+                }
                 if let Some(snap) = snapshot() {
                     let _ = session::save(&snap);
                 }
@@ -5467,6 +5471,7 @@ fn default_session() -> Session {
         intro: false,
         motion: true,
         tray: true,
+        tray_told: false,
         opts: [false; 4],
         keys: vec![],
         panes: vec![pane(&home), pane("D:\\"), pane("\\\\wsl.localhost"), pane(THIS_PC)],
@@ -5541,6 +5546,7 @@ fn main() -> Result<()> {
         NET_DIRS.set(ses.net_dirs);
         MOTION.set(ses.motion);
         tray::ON_CLOSE.set(ses.tray);
+        tray::TOLD.set(ses.tray_told);
         KEYS.set(keys::load(&ses.keys));
         // keys end up in the Everything query, so only well-formed extensions are kept
         let keep = |v: &Vec<String>| v.iter().filter_map(|k| clean_ext(k)).collect::<Vec<_>>();

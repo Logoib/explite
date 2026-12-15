@@ -23,6 +23,8 @@ const RUN_NAME: PCWSTR = w!("explite");
 thread_local! {
     /// the user's "closing the window keeps it in the tray" setting
     pub static ON_CLOSE: Cell<bool> = const { Cell::new(true) };
+    /// the user was told once that the closed window stays in the tray
+    pub static TOLD: Cell<bool> = const { Cell::new(false) };
     static RESIDENT: Cell<bool> = const { Cell::new(false) };
     static QUITTING: Cell<bool> = const { Cell::new(false) };
     /// how the window first appears, while explite started in the tray and was not opened yet
@@ -81,12 +83,17 @@ pub fn start(main: HWND) {
     icon(main, NIM_ADD);
     register_keys();
     if let Some(text) = taken_text() {
-        let mut d = NOTIFYICONDATAW { uFlags: NIF_INFO, dwInfoFlags: NIIF_WARNING, ..data(main) };
-        put(&mut d.szInfoTitle, "explite");
-        put(&mut d.szInfo, &text);
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
-        }
+        notify(main, NIIF_WARNING, &text);
+    }
+}
+
+/// Shows a notification from the tray icon.
+fn notify(main: HWND, kind: NOTIFY_ICON_INFOTIP_FLAGS, text: &str) {
+    let mut d = NOTIFYICONDATAW { uFlags: NIF_INFO, dwInfoFlags: kind, ..data(main) };
+    put(&mut d.szInfoTitle, "explite");
+    put(&mut d.szInfo, text);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
     }
 }
 
@@ -181,6 +188,14 @@ pub fn hotkey(lp: LPARAM) {
 /// Whether closing the window should only hide it. Closing it while hidden means quit.
 pub fn stays(main: HWND) -> bool {
     RESIDENT.get() && ON_CLOSE.get() && !QUITTING.get() && unsafe { IsWindowVisible(main) }.as_bool()
+}
+
+/// Says once, ever, that the window the user is closing stays in the tray. Before the session is saved,
+/// so the saved one knows.
+pub fn tell_once(main: HWND) {
+    if stays(main) && !TOLD.replace(true) {
+        notify(main, NIIF_INFO, tr(T::TrayFirst));
+    }
 }
 
 pub fn hide(main: HWND) {
