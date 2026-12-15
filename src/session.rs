@@ -39,6 +39,8 @@ pub struct Session {
     pub intro: bool,
     /// play the window's motions (Windows' own animation setting can still turn them off)
     pub motion: bool,
+    /// closing the window keeps explite in the tray
+    pub tray: bool,
     /// search box toggles: match case, whole word, regex, only under the pane's folder
     pub opts: [bool; 4],
     /// every action's keys: (action code, key, key), see keys::save
@@ -72,6 +74,7 @@ impl Session {
         out += &format!("filter\t{}\t{}\t{}\n", *folder as u8, list(on), list(custom));
         out += &format!("intro\t{}\n", self.intro as u8);
         out += &format!("motion\t{}\n", self.motion as u8);
+        out += &format!("tray\t{}\n", self.tray as u8);
         out += &format!("searchopt\t{}\n", self.opts.map(|b| if b { '1' } else { '0' }).iter().collect::<String>());
         for (code, a, b) in &self.keys {
             out += &format!("key\t{}\t{a}\t{b}\n", clean_name(code));
@@ -108,6 +111,7 @@ impl Session {
             filter: (false, vec![], vec![]),
             intro: false,
             motion: true,
+            tray: true,
             opts: [false; 4],
             keys: vec![],
             panes: vec![],
@@ -149,6 +153,7 @@ impl Session {
                 }
                 Some("intro") => s.intro = flag(f.next()),
                 Some("motion") => s.motion = flag(f.next()),
+                Some("tray") => s.tray = flag(f.next()),
                 Some("searchopt") => {
                     let v: Vec<bool> = f.next().unwrap_or("").chars().map(|c| c == '1').collect();
                     for (o, b) in s.opts.iter_mut().zip(v) {
@@ -218,6 +223,7 @@ mod tests {
             filter: (true, vec!["pdf".into(), "dwg".into()], vec!["dwg".into()]),
             intro: true,
             motion: false,
+            tray: false,
             opts: [true, false, true, false],
             keys: vec![("closetab".into(), 0x20057, 0)],
             panes: vec![
@@ -255,5 +261,6 @@ mod tests {
         let s = Session::from_text("explite\t1\npane\t9\ntab\tC:\\\t\nlayout\tx\n").unwrap();
         assert_eq!(s.panes[0].cur, 0);
         assert_eq!(s.n, 2);
+        assert!(s.tray, "a session from before the tray keeps the default");
     }
 }
