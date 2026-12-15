@@ -166,17 +166,21 @@ fn mods(o: Opts) -> String {
 }
 
 /// The whole query: the folder `scope` (only with `here`), the name words or one regex, then the type filter.
+/// Case and whole word go before one `<group>`: before each word they miss the second half of `a|b` and break
+/// a quoted phrase.
 /// Names only, never file contents, so it stays an index lookup. Empty when there is nothing to look for.
 pub fn compose(text: &str, o: Opts, scope: Option<&str>, folders: bool, exts: &[String]) -> String {
     let t = text.trim();
+    // a phrase still being typed would swallow what follows it
+    let close = if t.matches('"').count() % 2 == 1 { "\"" } else { "" };
     let term = if t.is_empty() {
         String::new()
     } else if o.regex {
         format!("{}{}", mods(o), quoted(t))
     } else if o.case || o.word {
-        t.split_whitespace().map(|w| format!("{}{w}", mods(o))).collect::<Vec<_>>().join(" ")
+        format!("{}<{t}{close}>", mods(o))
     } else {
-        t.to_string()
+        format!("{t}{close}")
     };
     let rest = filtered(&term, folders, exts);
     match scope.filter(|_| o.here && !rest.is_empty()) {
@@ -288,7 +292,10 @@ mod tests {
         let o = |case, word, regex, here| Opts { case, word, regex, here };
         let none: &[String] = &[];
         assert_eq!(compose(" foo bar ", Opts::default(), Some("C:\\x"), false, none), "foo bar");
-        assert_eq!(compose("foo bar", o(true, true, false, false), None, false, none), "case:ww:foo case:ww:bar");
+        assert_eq!(compose("foo bar", o(true, true, false, false), None, false, none), "case:ww:<foo bar>");
+        assert_eq!(compose("Foo|Bar !\"b c\"", o(true, false, false, false), None, false, none), "case:<Foo|Bar !\"b c\">");
+        assert_eq!(compose("\"foo ba", o(false, true, false, false), None, true, none), "ww:<\"foo ba\"> folder:");
+        assert_eq!(compose("a !b", Opts::default(), None, false, none), "a !b");
         assert_eq!(compose("^a(b|c)$", o(false, false, true, false), None, false, &["rs".into()]), "regex:\"^a(b|c)$\" ext:rs");
         // only under the pane's folder; a drive root is fine, it is still a name lookup
         assert_eq!(compose("*.rs", o(false, false, false, true), Some("D:\\src\\"), false, none), "\"D:\\src\\\" *.rs");

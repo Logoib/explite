@@ -36,10 +36,11 @@ pub fn is_share(path: &str) -> bool {
 }
 
 /// Name and type conditions of a direct search.
-/// shortcut: every word must be in the name; `*` `?` `"` only separate words, and regex, `|`, `<>` and
-/// `name:` terms are not understood. Port them if people search unindexed folders with them.
+/// shortcut: `*` `?` only separate the parts of a word, and regex, `|`, `<>` and `name:` terms are not
+/// understood. Port them if people search unindexed folders with them.
 pub struct Want {
-    words: Vec<String>,
+    /// the parts of each word, or of a "quoted phrase", and whether it was `!excluded`
+    words: Vec<(bool, Vec<String>)>,
     opts: Opts,
     folders: bool,
     exts: Vec<String>,
@@ -47,11 +48,18 @@ pub struct Want {
 
 impl Want {
     pub fn new(text: &str, opts: Opts, folders: bool, exts: Vec<String>) -> Self {
-        let words = text
-            .split(|c: char| c.is_whitespace() || "*?\"".contains(c))
-            .filter(|w| !w.is_empty())
-            .map(|w| if opts.case { w.into() } else { w.to_lowercase() })
-            .collect();
+        let text = if opts.case { text.to_string() } else { text.to_lowercase() };
+        let (mut words, mut quoted) = (Vec::new(), false);
+        for w in text.split(|c: char| {
+            quoted ^= c == '"';
+            c.is_whitespace() && !quoted
+        }) {
+            let not = w.starts_with('!');
+            let parts = w[not as usize..].split(['*', '?', '"']).filter(|p| !p.is_empty()).map(String::from).collect::<Vec<_>>();
+            if !parts.is_empty() {
+                words.push((not, parts));
+            }
+        }
         Want { words, opts, folders, exts }
     }
 
@@ -69,11 +77,12 @@ impl Want {
         }
         let name = if self.opts.case { name.to_string() } else { name.to_lowercase() };
         let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
-        self.words.iter().all(|w| {
+        let has = |w: &String| {
             name.match_indices(w.as_str()).any(|(i, _)| {
                 !self.opts.word || (edge(name[..i].chars().next_back()) && edge(name[i + w.len()..].chars().next()))
             })
-        })
+        };
+        self.words.iter().all(|(not, parts)| parts.iter().all(has) != *not)
     }
 }
 
@@ -220,6 +229,11 @@ mod tests {
         assert!(case.matches("Report.txt", false) && !case.matches("report.txt", false));
         let word = want("배관", Opts { word: true, ..Default::default() }, false, &[]);
         assert!(word.matches("a 배관-1.txt", false) && !word.matches("배관도.txt", false));
+        let not = want("report !draft !\"old copy\" !*.tmp !", Opts::default(), false, &[]);
+        assert!(not.matches("Report copy old.txt", false));
+        assert!(!not.matches("report DRAFT.txt", false) && !not.matches("report old copy.txt", false) && !not.matches("report.tmp", false));
+        let phrase = want("\"a b", Opts::default(), false, &[]);
+        assert!(phrase.matches("x a b.txt", false) && !phrase.matches("b a.txt", false));
         assert!(Want::simplified("a|b", Opts::default()) && !Want::simplified("*.dwg", Opts::default()));
     }
 
