@@ -4512,12 +4512,13 @@ enum Spot {
 }
 
 /// (spot, title, body) of each tour page.
-const INTRO: [(Spot, T, T); 7] = [
+const INTRO: [(Spot, T, T); 8] = [
     (Spot::Bar(&[Cmd::Tree]), T::Tour1T, T::Tour1B),
     (Spot::Bar(&[Cmd::Split(1), Cmd::Split(2), Cmd::Split(3), Cmd::Split(4)]), T::Tour2T, T::Tour2B),
     (Spot::Tabs, T::Tour3T, T::Tour3B),
     (Spot::Addr, T::Tour4T, T::Tour4B),
     (Spot::Bar(&[Cmd::Search]), T::Tour5T, T::Tour5B),
+    (Spot::Bar(&[Cmd::Search]), T::TourWordsT, T::TourWordsB),
     (Spot::Bar(&[Cmd::Help, Cmd::Search, Cmd::Settings]), T::Tour6T, T::Tour6B),
     (Spot::Bar(&[Cmd::Settings]), T::Tour7T, T::Tour7B),
 ];
