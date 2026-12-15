@@ -269,7 +269,11 @@ thread_local! {
     /// When the network instance was last started.
     static NET_SINCE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     static FILTER: RefCell<Filter> = RefCell::new(Filter::default());
-    static CHIP_HOVER: Cell<Option<Chip>> = const { Cell::new(None) };
+    /// the global search box's own filter, off at every start
+    static SPOT_FILTER: RefCell<Filter> = RefCell::new(Filter::default());
+    /// extensions the user added, offered by both filters
+    static CUSTOM: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static CHIP_HOVER: Cell<Option<(Ui, Chip)>> = const { Cell::new(None) };
     /// developer filter popup, its hovered cell, and when it last closed
     static POP: Cell<HWND> = Cell::new(HWND::default());
     static POP_HOVER: Cell<Option<usize>> = const { Cell::new(None) };
@@ -1846,9 +1850,9 @@ fn relayout() {
         let r = p.search_rc;
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         place(sh, r.left, r.top, w, h);
-        let opts_left = opt_rects(w)[0].left;
+        let opts_left = opt_rects(Ui::Panel, w)[0].left;
         place(q, s(10), (s(32) - s(18)) / 2, opts_left - s(16), s(18));
-        let (_, add, bottom) = chip_layout(w);
+        let (_, add, bottom) = chip_layout(Ui::Panel, w);
         place(ext, add.left + s(8), (add.top + add.bottom - s(18)) / 2, add.right - add.left - s(12), s(18));
         let st_right = if p.indexing { indexing_rect(w, bottom).left - s(6) } else { w };
         place(st, s(4), bottom + s(6), st_right - s(4), s(18));
@@ -2066,9 +2070,20 @@ fn paint_search(dc: HDC, rc: RECT) {
     let bx = RECT { left: 0, top: 0, right: rc.right, bottom: s(32) };
     fill(dc, bx, t.input);
     frame(dc, bx, t.border(), 1);
-    let (chips, add, _) = chip_layout(rc.right);
-    let f = FILTER.with_borrow(|f| f.clone());
-    let hover = CHIP_HOVER.get();
+    let add = paint_chips(dc, Ui::Panel, rc.right);
+    if let Some(Some(k)) = app(|a| a.indexing.then_some(a.spin)) {
+        let r = indexing_rect(rc.right, add.bottom);
+        spinner(dc, RECT { right: r.left + s(18), ..r }, k, t.accent, ICON_MD.get());
+        text(dc, RECT { left: r.left + s(22), ..r }, tr(T::Indexing), t.dim(), FONT.get(), DT_LEFT | DT_END_ELLIPSIS);
+    }
+}
+
+/// Draws the filter toggles and chips; returns the "add extension" box.
+fn paint_chips(dc: HDC, ui: Ui, w: i32) -> RECT {
+    let t = theme();
+    let (chips, add, _) = chip_layout(ui, w);
+    let f = ui.filter().with_borrow(|f| f.clone());
+    let hover = CHIP_HOVER.get().filter(|h| h.0 == ui).map(|h| h.1);
     for (c, r) in chips {
         if let Chip::Opt(i) = c {
             let on = f.is_on(c);
@@ -2102,11 +2117,7 @@ fn paint_search(dc: HDC, rc: RECT) {
         }
     }
     pill(dc, add, t.input, t.border());
-    if let Some(Some(k)) = app(|a| a.indexing.then_some(a.spin)) {
-        let r = indexing_rect(rc.right, add.bottom);
-        spinner(dc, RECT { right: r.left + s(18), ..r }, k, t.accent, ICON_MD.get());
-        text(dc, RECT { left: r.left + s(22), ..r }, tr(T::Indexing), t.dim(), FONT.get(), DT_LEFT | DT_END_ELLIPSIS);
-    }
+    add
 }
 
 /// Right end of the status row, where the indexing spinner and its label go.
@@ -3244,7 +3255,7 @@ fn snapshot() -> Option<Session> {
             lang: i18n::code(LANG.get()).into(),
             net: EV_NET.get(),
             net_dirs: NET_DIRS.with_borrow(Vec::clone),
-            filter: FILTER.with_borrow(|f| (f.folder, f.on.clone(), f.custom.clone())),
+            filter: FILTER.with_borrow(|f| (f.folder, f.on.clone(), CUSTOM.with_borrow(Vec::clone))),
             intro: INTRO_SEEN.get(),
             motion: MOTION.get(),
             tray: tray::ON_CLOSE.get(),
@@ -3264,12 +3275,24 @@ fn snapshot() -> Option<Session> {
 
 // ---------- search filter ----------
 
+/// The two places to search from: the panel at the right, and the box the global key brings up.
+#[derive(Clone, Copy, PartialEq)]
+enum Ui {
+    Panel,
+    Spot,
+}
+
+impl Ui {
+    fn filter(self) -> &'static std::thread::LocalKey<RefCell<Filter>> {
+        if self == Ui::Spot { &SPOT_FILTER } else { &FILTER }
+    }
+}
+
 /// Search type filter. `on` holds checked keys: Office labels, developer and added extensions.
 #[derive(Clone, Default)]
 struct Filter {
     folder: bool,
     on: Vec<String>,
-    custom: Vec<String>,
     opts: everything::Opts,
 }
 
@@ -3289,8 +3312,9 @@ fn opt_mut(o: &mut everything::Opts, i: usize) -> &mut bool {
     }
 }
 
-/// The search box toggles, right-aligned inside the query box.
-fn opt_rects(w: i32) -> Vec<RECT> {
+/// The search box toggles, right-aligned inside the query box. The global box has no folder of its own,
+/// so it goes without the scope toggle.
+fn opt_rects(ui: Ui, w: i32) -> Vec<RECT> {
     let here_w = unsafe {
         let dc = CreateCompatibleDC(None);
         // as wide as the longer of its two labels, so it does not jump when clicked
@@ -3298,11 +3322,13 @@ fn opt_rects(w: i32) -> Vec<RECT> {
         let _ = DeleteDC(dc);
         tw + s(16)
     };
-    let mut right = w - s(4);
+    let (edge, top, skip) = if ui == Ui::Spot { (s(16), (spot::input_h() - s(24)) / 2, 1) } else { (s(4), s(4), 0) };
+    let mut right = w - edge;
     let mut out: Vec<RECT> = [here_w, s(26), s(26), s(26)]
         .iter()
+        .skip(skip)
         .map(|&bw| {
-            let r = RECT { left: right - bw, top: s(4), right, bottom: s(28) };
+            let r = RECT { left: right - bw, top, right, bottom: top + s(24) };
             right -= bw + s(2);
             r
         })
@@ -3388,7 +3414,7 @@ impl Filter {
         match c {
             Chip::Folder => self.folder,
             Chip::Office(i) => self.has(everything::OFFICE[i].0),
-            Chip::Custom(i) | Chip::Remove(i) => self.custom.get(i).is_some_and(|k| self.has(k)),
+            Chip::Custom(i) | Chip::Remove(i) => CUSTOM.with_borrow(|v| v.get(i).is_some_and(|k| self.has(k))),
             Chip::Dev => self.dev_count() > 0,
             Chip::Opt(i) => {
                 let mut o = self.opts;
@@ -3400,7 +3426,7 @@ impl Filter {
         match c {
             Chip::Folder => tr(T::ChipFolder).into(),
             Chip::Office(i) => everything::OFFICE[i].0.into(),
-            Chip::Custom(i) | Chip::Remove(i) => self.custom.get(i).cloned().unwrap_or_default(),
+            Chip::Custom(i) | Chip::Remove(i) => CUSTOM.with_borrow(|v| v.get(i).cloned()).unwrap_or_default(),
             Chip::Dev => match self.dev_count() {
                 0 => tr(T::ChipDev).into(),
                 n => format!("{} {n}", tr(T::ChipDev)),
@@ -3430,13 +3456,15 @@ fn clean_ext(e: &str) -> Option<String> {
 }
 
 /// Adds the extensions typed in the box (separated by spaces, commas or semicolons) and checks them.
-fn add_exts(text: &str) {
-    FILTER.with_borrow_mut(|f| {
+fn add_exts(ui: Ui, text: &str) {
+    ui.filter().with_borrow_mut(|f| {
         for e in text.split(|c: char| c == ';' || c == ',' || c.is_whitespace()).filter_map(clean_ext) {
             let builtin = everything::OFFICE.iter().any(|o| o.0 == e) || everything::DEV.contains(&e.as_str());
-            if !builtin && !f.custom.contains(&e) {
-                f.custom.push(e.clone());
-            }
+            CUSTOM.with_borrow_mut(|v| {
+                if !builtin && !v.contains(&e) {
+                    v.push(e.clone());
+                }
+            });
             if !f.has(&e) {
                 f.on.push(e);
             }
@@ -3444,16 +3472,17 @@ fn add_exts(text: &str) {
     });
 }
 
-/// Filter chips of a search panel `w` wide, wrapped into rows under the query box;
+/// Filter chips of a search box `w` wide, wrapped into rows under the query box;
 /// also the "add extension" box after them and the bottom of the last row.
-fn chip_layout(w: i32) -> (Vec<(Chip, RECT)>, RECT, i32) {
-    let f = FILTER.with_borrow(|f| f.clone());
+fn chip_layout(ui: Ui, w: i32) -> (Vec<(Chip, RECT)>, RECT, i32) {
+    let f = ui.filter().with_borrow(|f| f.clone());
     let mut chips = vec![Chip::Folder];
     chips.extend((0..everything::OFFICE.len()).map(Chip::Office));
-    chips.extend((0..f.custom.len()).map(Chip::Custom));
+    chips.extend((0..CUSTOM.with_borrow(Vec::len)).map(Chip::Custom));
     chips.push(Chip::Dev);
-    let (h, gap, edge) = (s(24), s(4), s(6));
-    let (mut x, mut y) = (edge, s(38));
+    let (h, gap) = (s(24), s(4));
+    let (edge, top) = if ui == Ui::Spot { (s(16), spot::input_h() + s(8)) } else { (s(6), s(38)) };
+    let (mut x, mut y) = (edge, top);
     let mut next = |cw: i32| {
         if x + cw > w - edge && x > edge {
             x = edge;
@@ -3473,12 +3502,12 @@ fn chip_layout(w: i32) -> (Vec<(Chip, RECT)>, RECT, i32) {
         let _ = DeleteDC(dc);
     }
     let add = next(s(92));
-    out.extend(opt_rects(w).into_iter().enumerate().map(|(i, r)| (Chip::Opt(i), r)));
+    out.extend(opt_rects(ui, w).into_iter().enumerate().map(|(i, r)| (Chip::Opt(i), r)));
     (out, add, add.bottom)
 }
 
-fn chip_at(w: i32, x: i32, y: i32) -> Option<Chip> {
-    let (c, r) = chip_layout(w).0.into_iter().find(|(_, r)| contains(r, x, y))?;
+fn chip_at(ui: Ui, w: i32, x: i32, y: i32) -> Option<Chip> {
+    let (c, r) = chip_layout(ui, w).0.into_iter().find(|(_, r)| contains(r, x, y))?;
     Some(match c {
         Chip::Custom(i) if x >= r.right - s(20) => Chip::Remove(i),
         c => c,
@@ -3486,33 +3515,63 @@ fn chip_at(w: i32, x: i32, y: i32) -> Option<Chip> {
 }
 
 /// Lays the chips out again (their rows may change) and searches with the new filter.
-fn filter_changed() {
+fn filter_changed(ui: Ui) {
+    if ui == Ui::Spot {
+        return spot::filter_changed();
+    }
     relayout();
     run_query();
 }
 
-fn click_chip(c: Chip, host: HWND, w: i32) {
+/// Mouse over and on the chips of `host`.
+fn chip_mouse(ui: Ui, host: HWND, msg: u32, lp: LPARAM) {
+    let (x, y) = lparam_xy(lp);
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(host, &mut rc);
+    }
+    let at = if msg == WM_MOUSELEAVE { None } else { chip_at(ui, rc.right, x, y) };
+    if msg == WM_LBUTTONUP {
+        if let Some(c) = at {
+            click_chip(ui, c, host, rc.right);
+        }
+        return;
+    }
+    let at = at.map(|c| (ui, c));
+    if CHIP_HOVER.replace(at) != at {
+        invalidate(host);
+    }
+    if msg == WM_MOUSEMOVE {
+        track_leave(host);
+    }
+}
+
+fn click_chip(ui: Ui, c: Chip, host: HWND, w: i32) {
+    let filter = ui.filter();
     match c {
-        Chip::Folder => FILTER.with_borrow_mut(|f| f.folder = !f.folder),
-        Chip::Office(i) => FILTER.with_borrow_mut(|f| f.toggle(everything::OFFICE[i].0)),
-        Chip::Custom(i) => FILTER.with_borrow_mut(|f| {
-            if let Some(k) = f.custom.get(i).cloned() {
-                f.toggle(&k);
+        Chip::Folder => filter.with_borrow_mut(|f| f.folder = !f.folder),
+        Chip::Office(i) => filter.with_borrow_mut(|f| f.toggle(everything::OFFICE[i].0)),
+        Chip::Custom(i) => {
+            if let Some(k) = CUSTOM.with_borrow(|v| v.get(i).cloned()) {
+                filter.with_borrow_mut(|f| f.toggle(&k));
             }
-        }),
-        Chip::Remove(i) => FILTER.with_borrow_mut(|f| {
-            if i < f.custom.len() {
-                let k = f.custom.remove(i);
-                f.on.retain(|x| *x != k);
+        }
+        Chip::Remove(i) => {
+            let k = CUSTOM.with_borrow_mut(|v| v.remove(i));
+            for u in [Ui::Panel, Ui::Spot] {
+                u.filter().with_borrow_mut(|f| f.on.retain(|x| *x != k));
             }
-        }),
+            if ui == Ui::Spot {
+                filter_changed(Ui::Panel);
+            }
+        }
         Chip::Opt(i) => {
-            let here = FILTER.with_borrow_mut(|f| {
+            let here = filter.with_borrow_mut(|f| {
                 let v = opt_mut(&mut f.opts, i);
                 *v = !*v;
                 f.opts.here
             });
-            if let Some(q) = app(|a| a.search.query) {
+            if let (Ui::Panel, Some(q)) = (ui, app(|a| a.search.query)) {
                 set_cue(q, here);
             }
         }
@@ -3521,13 +3580,13 @@ fn click_chip(c: Chip, host: HWND, w: i32) {
             if POP_CLOSED.get().is_some_and(|t| t.elapsed().as_millis() < 300) {
                 return;
             }
-            if let Some((_, r)) = chip_layout(w).0.into_iter().find(|(k, _)| *k == Chip::Dev) {
-                open_dev_popup(screen_pt(host, r.left, r.bottom + s(2)));
+            if let Some((_, r)) = chip_layout(ui, w).0.into_iter().find(|(k, _)| *k == Chip::Dev) {
+                open_dev_popup(ui, screen_pt(host, r.left, r.bottom + s(2)));
             }
             return;
         }
     }
-    filter_changed();
+    filter_changed(ui);
 }
 
 /// Suggestions for the "add extension" box (IAutoComplete pulls them through IEnumString).
@@ -3621,8 +3680,8 @@ fn pop_layout() -> (Vec<RECT>, RECT, i32, i32) {
     (cells, clear, w, top + rows * ch + s(10))
 }
 
-fn open_dev_popup(at: POINT) {
-    let Some(main) = app(|a| a.main) else { return };
+fn open_dev_popup(ui: Ui, at: POINT) {
+    let Some(main) = (if ui == Ui::Spot { Some(spot::window()) } else { app(|a| a.main) }) else { return };
     let (_, _, w, h) = pop_layout();
     let mut m = RECT::default();
     unsafe {
@@ -3651,6 +3710,23 @@ fn open_dev_popup(at: POINT) {
     }
 }
 
+/// Whose filter the open popup shows.
+fn pop_ui() -> Ui {
+    let owner = unsafe { GetWindow(POP.get(), GW_OWNER) };
+    if owner.is_ok_and(|h| h == spot::window()) { Ui::Spot } else { Ui::Panel }
+}
+
+/// Toggles the popup's extension `i`, or clears them all (usize::MAX).
+fn pop_click(i: usize) {
+    let ui = pop_ui();
+    ui.filter().with_borrow_mut(|f| match everything::DEV.get(i) {
+        Some(e) => f.toggle(e),
+        None => f.on.retain(|k| !everything::DEV.contains(&k.as_str())),
+    });
+    invalidate(POP.get());
+    filter_changed(ui);
+}
+
 fn close_pop() {
     let pop = POP.get();
     if !pop.is_invalid() {
@@ -3663,7 +3739,7 @@ fn close_pop() {
 fn paint_pop(dc: HDC, rc: RECT) {
     let t = theme();
     let (cells, clear, _, _) = pop_layout();
-    let f = FILTER.with_borrow(|f| f.clone());
+    let f = pop_ui().filter().with_borrow(|f| f.clone());
     let hover = POP_HOVER.get();
     fill(dc, rc, t.bg);
     frame(dc, rc, t.border(), 1);
@@ -3717,13 +3793,9 @@ extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             WM_LBUTTONUP => {
                 let (x, y) = lparam_xy(lp);
-                match pop_hit(x, y) {
-                    Some(usize::MAX) => FILTER.with_borrow_mut(|f| f.on.retain(|k| !everything::DEV.contains(&k.as_str()))),
-                    Some(i) => FILTER.with_borrow_mut(|f| f.toggle(everything::DEV[i])),
-                    None => return LRESULT(0),
+                if let Some(i) = pop_hit(x, y) {
+                    pop_click(i);
                 }
-                invalidate(hwnd);
-                filter_changed();
             }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_DESTROY => {
@@ -4786,7 +4858,7 @@ fn handle_key(msg: &MSG) -> bool {
     let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
     let pressed = vk.0 as u32 | if ctrl { keys::CTRL } else { 0 } | if shift { keys::SHIFT } else { 0 } | if alt { keys::ALT } else { 0 };
     let focus = unsafe { GetFocus() };
-    if take_key(msg.hwnd, vk, pressed) || spot::key(msg.hwnd, vk, ctrl) {
+    if take_key(msg.hwnd, vk, pressed) || spot::key(msg.hwnd, vk, ctrl, shift) {
         return true;
     }
     let Some((main, rename, addrs, query, ext, list, active)) = app(|a| {
@@ -4838,10 +4910,10 @@ fn handle_key(msg: &MSG) -> bool {
     }
     if focus == ext && matches!(vk, VK_RETURN | VK_ESCAPE) {
         if vk == VK_RETURN {
-            add_exts(&get_text(ext));
+            add_exts(Ui::Panel, &get_text(ext));
         }
         set_text(ext, "");
-        filter_changed();
+        filter_changed(Ui::Panel);
         return true;
     }
     if focus == query {
@@ -5320,29 +5392,7 @@ extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let _ = KillTimer(Some(hwnd), TIMER_QUERY);
                 run_query();
             }
-            WM_MOUSEMOVE => {
-                let (x, y) = lparam_xy(lp);
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-                let h = chip_at(rc.right, x, y);
-                if CHIP_HOVER.replace(h) != h {
-                    invalidate(hwnd);
-                }
-                track_leave(hwnd);
-            }
-            WM_MOUSELEAVE => {
-                if CHIP_HOVER.take().is_some() {
-                    invalidate(hwnd);
-                }
-            }
-            WM_LBUTTONUP => {
-                let (x, y) = lparam_xy(lp);
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-                if let Some(c) = chip_at(rc.right, x, y) {
-                    click_chip(c, hwnd, rc.right);
-                }
-            }
+            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP => chip_mouse(Ui::Panel, hwnd, msg, lp),
             WM_COPYDATA => {
                 let cds = &*(lp.0 as *const COPYDATASTRUCT);
                 let src = [EVERYTHING_REPLY, EVERYTHING_REPLY_NET].iter().position(|m| cds.dwData == *m as usize);
@@ -5496,7 +5546,8 @@ fn main() -> Result<()> {
         let keep = |v: &Vec<String>| v.iter().filter_map(|k| clean_ext(k)).collect::<Vec<_>>();
         let [case, word, regex, here] = ses.opts;
         let opts = everything::Opts { case, word, regex, here };
-        FILTER.set(Filter { folder: ses.filter.0, on: keep(&ses.filter.1), custom: keep(&ses.filter.2), opts });
+        FILTER.set(Filter { folder: ses.filter.0, on: keep(&ses.filter.1), opts });
+        CUSTOM.set(keep(&ses.filter.2));
         set_app_dark(theme().dark);
         let main = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -5667,7 +5718,6 @@ mod tests {
         let f = Filter {
             folder: false,
             on: vec!["docx".into(), "dwg".into(), "doc".into()],
-            custom: vec!["dwg".into()],
             ..Default::default()
         };
         assert_eq!(f.exts(), ["docx", "doc", "dwg"]);

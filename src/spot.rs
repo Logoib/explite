@@ -12,7 +12,11 @@ const WM_APP_RUN: u32 = WM_APP + 4;
 struct Spot {
     hwnd: HWND,
     edit: HWND,
+    /// "add extension" box after the filter chips
+    ext: HWND,
     list: HWND,
+    /// filter chip the keyboard is on (Tab), toggled with Space; typing still goes to the text
+    at: Option<Chip>,
     /// results from this PC's Everything and from the network instance
     parts: [Vec<Item>; 2],
     items: Vec<Item>,
@@ -43,8 +47,12 @@ pub fn window() -> HWND {
     get(|s| s.hwnd)
 }
 
-fn input_h() -> i32 {
+pub fn input_h() -> i32 {
     s(56)
+}
+/// Height of the input line and the filter chips under it, in a box `w` wide.
+fn head_h(w: i32) -> i32 {
+    chip_layout(Ui::Spot, w).2 + s(10)
 }
 fn foot_h() -> i32 {
     s(30)
@@ -71,8 +79,10 @@ pub fn create() -> Result<()> {
         // Everything may run elevated; let its WM_COPYDATA replies through UIPI.
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
         let edit = child(w!("EDIT"), "", WINDOW_STYLE(ES_AUTOHSCROLL as u32), hwnd, 0);
+        let ext = child(w!("EDIT"), "", WINDOW_STYLE(ES_AUTOHSCROLL as u32), hwnd, 0);
+        let _ = autocomplete(ext); // the edit control keeps it
         let list = result_list(hwnd);
-        get(|s| (s.hwnd, s.edit, s.list) = (hwnd, edit, list));
+        get(|s| (s.hwnd, s.edit, s.ext, s.list) = (hwnd, edit, ext, list));
     }
     Ok(())
 }
@@ -84,11 +94,12 @@ pub fn toggle() {
 /// Shows the empty box on the screen the mouse is on, in the current theme, language and fonts.
 /// shortcut: sized for the main window's screen scale; use the target screen's when scales are mixed.
 fn open() {
-    let (hwnd, edit, list) = get(|s| (s.hwnd, s.edit, s.list));
+    let (hwnd, edit, ext, list) = get(|s| (s.hwnd, s.edit, s.ext, s.list));
     unsafe {
         get(|s| {
             s.before = GetForegroundWindow();
             s.synced = false;
+            s.at = None;
         });
         dwm_theme(hwnd);
         let round = 2u32; // DWMWCP_ROUND, Windows 11
@@ -97,7 +108,9 @@ fn open() {
         set_text(hwnd, tr(T::ActSpotlight));
         send(edit, WM_SETFONT, BIG.get().0 as usize, 1);
         send(list, WM_SETFONT, FONT.get().0 as usize, 1);
+        send(ext, WM_SETFONT, FONT.get().0 as usize, 1);
         send(edit, EM_SETCUEBANNER, 1, wide(tr(T::CueSearch)).as_ptr() as isize);
+        send(ext, EM_SETCUEBANNER, 1, wide(tr(T::CueExt)).as_ptr() as isize);
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -106,8 +119,9 @@ fn open() {
         let a = m.rcWork;
         let w = s(680).min(a.right - a.left);
         let (x, y) = ((a.left + a.right - w) / 2, a.top + (a.bottom - a.top) / 5);
-        let _ = SetWindowPos(hwnd, None, x, y, w, input_h(), SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(hwnd, None, x, y, w, head_h(w), SWP_NOZORDER | SWP_NOACTIVATE);
         set_text(edit, "");
+        set_text(ext, "");
         changed();
         query();
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -122,6 +136,9 @@ fn open() {
 /// `back` gives the focus to the window that had it before.
 fn hide(back: bool) {
     let (hwnd, before) = get(|s| (s.hwnd, s.before));
+    if pop_ui() == Ui::Spot {
+        close_pop();
+    }
     unsafe {
         if back && GetForegroundWindow() == hwnd {
             let _ = SetForegroundWindow(before);
@@ -131,13 +148,31 @@ fn hide(back: bool) {
     }
 }
 
-/// The text changed: what is on screen is no longer its result.
+/// The text or the filter changed: what is on screen is no longer its result.
 fn changed() {
     get(|s| {
         s.seq = s.seq.wrapping_add(1) & 0x7FFF_FFFF;
         s.enter = None;
         s.waited = 0;
     });
+}
+
+/// Searches again at once with the new filter; typing goes on in the text.
+pub fn filter_changed() {
+    let (hwnd, edit) = get(|s| (s.hwnd, s.edit));
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_TYPE);
+        let _ = SetFocus(Some(edit));
+    }
+    changed();
+    query();
+    // the chips may have moved to other rows
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    arrange(rc.right, rc.bottom);
+    invalidate(hwnd);
 }
 
 /// Number a query is sent with: the text change and which instance (0 this PC, 1 network) answers.
@@ -167,8 +202,12 @@ fn engine() -> std::result::Result<HWND, T> {
 
 fn query() {
     let (hwnd, edit, list, seq) = get(|s| (s.hwnd, s.edit, s.list, s.seq));
-    // the whole PC, without the search panel's filters: what is typed is all that counts
-    let q = everything::compose(&get_text(edit), everything::Opts::default(), None, false, &[]);
+    // the whole PC, with this box's own filter; a filter alone lists nothing, so the box opens small
+    let text = get_text(edit);
+    let q = match text.trim() {
+        "" => String::new(),
+        _ => SPOT_FILTER.with_borrow(|f| everything::compose(&text, f.opts, None, f.folder, &f.exts())),
+    };
     get(|s| s.parts[1].clear());
     resize(!q.is_empty());
     if q.is_empty() {
@@ -257,13 +296,92 @@ fn select(i: i32) {
     send(list, LVM_ENSUREVISIBLE, i, 0);
 }
 
+/// The next stop of Tab: the text, each toggle and chip, then the "add extension" box (None).
+fn next_stop(chips: &[Chip], now: Option<Option<Chip>>, back: bool) -> Option<Option<Chip>> {
+    let mut stops = vec![Some(None)];
+    let (opts, rest): (Vec<Chip>, Vec<Chip>) = chips.iter().partition(|c| matches!(c, Chip::Opt(_)));
+    stops.extend(opts.into_iter().chain(rest).map(|c| Some(Some(c))));
+    stops.push(None);
+    let i = stops.iter().position(|x| *x == now).unwrap_or(0);
+    stops[(i + if back { stops.len() - 1 } else { 1 }) % stops.len()]
+}
+
+/// Moves the keyboard to the next filter, or back to the one before.
+fn tab(back: bool) {
+    let (hwnd, edit, ext, at) = get(|s| (s.hwnd, s.edit, s.ext, s.at));
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+        let chips: Vec<Chip> = chip_layout(Ui::Spot, rc.right).0.into_iter().map(|c| c.0).collect();
+        let to = next_stop(&chips, if GetFocus() == ext { None } else { Some(at) }, back);
+        get(|s| s.at = to.flatten());
+        let _ = SetFocus(Some(if to.is_none() { ext } else { edit }));
+    }
+    invalidate(hwnd);
+}
+
+/// Keys of the open developer popup: arrows move, Space toggles, Esc closes.
+fn pop_key(vk: VIRTUAL_KEY) -> bool {
+    let (n, cols) = (everything::DEV.len() as i32, POP_COLS as i32);
+    let step = match vk {
+        VK_LEFT => -1,
+        VK_RIGHT => 1,
+        VK_UP => -cols,
+        VK_DOWN => cols,
+        VK_SPACE => {
+            if let Some(i) = POP_HOVER.get() {
+                pop_click(i);
+            }
+            return true;
+        }
+        _ => {
+            close_pop();
+            return vk == VK_ESCAPE;
+        }
+    };
+    let now = POP_HOVER.get().filter(|i| *i < n as usize).map(|i| i as i32);
+    let to = now.map_or(0, |i| if (0..n).contains(&(i + step)) { i + step } else { i });
+    POP_HOVER.set(Some(to as usize));
+    invalidate(POP.get());
+    true
+}
+
 /// A key pressed in the box. True when it was used.
-pub fn key(at: HWND, vk: VIRTUAL_KEY, ctrl: bool) -> bool {
-    let hwnd = window();
+pub fn key(at: HWND, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+    let (hwnd, edit, ext) = get(|s| (s.hwnd, s.edit, s.ext));
     if at != hwnd && !unsafe { IsChild(hwnd, at) }.as_bool() {
         return false;
     }
+    if pop_ui() == Ui::Spot && pop_key(vk) {
+        return true;
+    }
+    if at == ext && vk != VK_TAB {
+        // the other keys belong to the suggestions
+        if !matches!(vk, VK_RETURN | VK_ESCAPE) {
+            return false;
+        }
+        if vk == VK_RETURN {
+            add_exts(Ui::Spot, &get_text(ext));
+            relayout(); // the search panel offers the added ones too
+        }
+        set_text(ext, "");
+        filter_changed();
+        return true;
+    }
     match vk {
+        VK_TAB if !ctrl => tab(shift),
+        VK_SPACE if at == edit && get(|s| s.at.is_some()) => {
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            if let Some(c) = get(|s| s.at) {
+                click_chip(Ui::Spot, c, hwnd, rc.right);
+            }
+            if pop_ui() == Ui::Spot {
+                POP_HOVER.set(Some(0));
+            }
+        }
         VK_ESCAPE => hide(true),
         VK_DOWN => select(selected() + 1),
         VK_UP => select(selected() - 1),
@@ -314,22 +432,25 @@ fn run(locate: bool) {
     }
 }
 
-/// The box is just the input line until something is typed.
+/// The box is just the input line and the filter until something is typed.
 fn resize(full: bool) {
     let hwnd = window();
     let mut r = RECT::default();
     unsafe {
         let _ = GetWindowRect(hwnd, &mut r);
-        let h = if full { s(430) } else { input_h() };
-        let _ = SetWindowPos(hwnd, None, 0, 0, r.right - r.left, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let w = r.right - r.left;
+        let h = head_h(w) + if full { s(374) } else { 0 };
+        let _ = SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
 fn arrange(w: i32, h: i32) {
-    let (edit, list) = get(|s| (s.edit, s.list));
-    place(edit, s(52), (input_h() - s(26)) / 2, w - s(68), s(26));
+    let (edit, ext, list) = get(|s| (s.edit, s.ext, s.list));
+    place(edit, s(52), (input_h() - s(26)) / 2, opt_rects(Ui::Spot, w)[0].left - s(60), s(26));
+    let add = chip_layout(Ui::Spot, w).1;
+    place(ext, add.left + s(8), (add.top + add.bottom - s(18)) / 2, add.right - add.left - s(12), s(18));
     let lw = w - 2 * s(8);
-    place(list, s(8), input_h() + s(6), lw, h - input_h() - s(6) - foot_h());
+    place(list, s(8), head_h(w) + s(6), lw, h - head_h(w) - s(6) - foot_h());
     let name = lw * 9 / 20;
     send(list, LVM_SETCOLUMNWIDTH, 0, name as isize);
     send(list, LVM_SETCOLUMNWIDTH, 1, (lw - name - s(20)) as isize);
@@ -337,12 +458,19 @@ fn arrange(w: i32, h: i32) {
 
 fn paint(dc: HDC, rc: RECT) {
     let t = theme();
-    let head = RECT { bottom: input_h(), ..rc };
+    let line = RECT { bottom: input_h(), ..rc };
     fill(dc, rc, t.side);
-    fill(dc, head, t.input);
-    glyph(dc, RECT { left: s(8), right: s(48), ..head }, G_SEARCH, t.dim(), ICON.get());
-    if rc.bottom > head.bottom {
-        fill(dc, RECT { top: head.bottom, bottom: head.bottom + 1, ..rc }, t.border());
+    fill(dc, line, t.input);
+    fill(dc, RECT { top: line.bottom, bottom: line.bottom + 1, ..rc }, t.border());
+    glyph(dc, RECT { left: s(8), right: s(48), ..line }, G_SEARCH, t.dim(), ICON.get());
+    paint_chips(dc, Ui::Spot, rc.right);
+    let at = get(|s| s.at);
+    if let Some((_, r)) = chip_layout(Ui::Spot, rc.right).0.into_iter().find(|(c, _)| Some(*c) == at) {
+        frame(dc, grow(r, s(2)), t.fg, s(1).max(1));
+    }
+    let head = head_h(rc.right);
+    if rc.bottom > head {
+        fill(dc, RECT { top: head, bottom: head + 1, ..rc }, t.border());
         let foot = RECT { left: s(16), top: rc.bottom - foot_h(), right: rc.right - s(16), ..rc };
         let hint = tr(T::SpotHint);
         let status = get(|s| s.status.clone());
@@ -392,7 +520,17 @@ pub extern "system" fn spot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 hide(true);
                 return LRESULT(0);
             }
-            WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE => {
+            WM_MOUSEMOVE | WM_MOUSELEAVE => chip_mouse(Ui::Spot, hwnd, msg, lp),
+            WM_LBUTTONUP => {
+                get(|s| s.at = None);
+                chip_mouse(Ui::Spot, hwnd, msg, lp);
+                let _ = SetFocus(Some(get(|s| s.edit)));
+                invalidate(hwnd);
+            }
+            WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE && lp.0 == get(|s| s.edit).0 as isize => {
+                if get(|s| s.at.take()).is_some() {
+                    invalidate(hwnd);
+                }
                 changed();
                 SetTimer(Some(hwnd), TIMER_TYPE, 50, None);
             }
@@ -433,6 +571,22 @@ mod tests {
         assert_eq!(parent(&it("a.txt", "D:\\work")), "D:\\work");
         assert_eq!(parent(&it("a.txt", "D:")), "D:\\");
         assert_eq!(parent(&it("C:", "")), THIS_PC);
+    }
+
+    #[test]
+    fn tab_goes_round_every_filter() {
+        // as laid out: chips first, the toggles in the input line last
+        let chips = [Chip::Folder, Chip::Dev, Chip::Opt(0)];
+        let (mut now, mut seen) = (Some(None), Vec::new());
+        for _ in 0..5 {
+            now = next_stop(&chips, now, false);
+            seen.push(now);
+        }
+        let c = |c| Some(Some(c));
+        assert!(seen == [c(Chip::Opt(0)), c(Chip::Folder), c(Chip::Dev), None, Some(None)]);
+        assert!(next_stop(&chips, Some(None), true).is_none());
+        // the chip it was on is gone
+        assert!(next_stop(&chips, c(Chip::Custom(3)), false) == c(Chip::Opt(0)));
     }
 
     #[test]
