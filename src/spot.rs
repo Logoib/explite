@@ -50,9 +50,9 @@ pub fn window() -> HWND {
 pub fn input_h() -> i32 {
     s(56)
 }
-/// Height of the input line and the filter chips under it, in a box `w` wide.
+/// Height of the input line, the filter chips and the line of search tips, in a box `w` wide.
 fn head_h(w: i32) -> i32 {
-    chip_layout(Ui::Spot, w).2 + s(10)
+    chip_layout(Ui::Spot, w).2 + s(30)
 }
 fn foot_h() -> i32 {
     s(30)
@@ -469,6 +469,11 @@ fn paint(dc: HDC, rc: RECT) {
         frame(dc, grow(r, s(2)), t.fg, s(1).max(1));
     }
     let head = head_h(rc.right);
+    // how words combine; a regular expression has its own way
+    if !SPOT_FILTER.with_borrow(|f| f.opts.regex) {
+        let tip = RECT { left: s(18), top: head - s(26), right: rc.right - s(16), bottom: head - s(6) };
+        text(dc, tip, tr(T::SpotTip), t.dim(), FONT.get(), DT_LEFT | DT_END_ELLIPSIS);
+    }
     if rc.bottom > head {
         fill(dc, RECT { top: head, bottom: head + 1, ..rc }, t.border());
         let foot = RECT { left: s(16), top: rc.bottom - foot_h(), right: rc.right - s(16), ..rc };
