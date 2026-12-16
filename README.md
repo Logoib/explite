@@ -37,7 +37,7 @@ Scroll as far as you like: the parent folders stay at the top. Click one to go t
 <td width="50%" valign="top">
 <picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/search-still.svg"><img src=".github/readme/search.svg" width="100%" alt="Four searches typed in turn, each leaving only the files that match"></picture>
 <br><b>Find any file by name</b><br>
-<a href="https://www.voidtools.com">Everything</a> is built in and searches the whole PC quickly. Narrow results by type, such as pdf or docx.
+<a href="https://www.voidtools.com">Everything</a> is built in and searches the whole PC quickly. Narrow results by type, such as pdf or docx, or by the date and time modified.
 </td>
 </tr>
 <tr>

@@ -147,13 +147,14 @@ pub fn filtered(q: &str, folders: bool, exts: &[String]) -> String {
 }
 
 /// Search box options, as in VS Code: match case, whole word, regular expression, and only
-/// under the current pane's folder.
+/// under the current pane's folder. Then the modified date, which has no toggle there.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Opts {
     pub case: bool,
     pub word: bool,
     pub regex: bool,
     pub here: bool,
+    pub when: Option<crate::when::When>,
 }
 
 /// shortcut: Everything 1.4 has no escape for `"` inside a quoted term, so it is dropped; add one if 1.5 is bundled.
@@ -165,7 +166,7 @@ fn mods(o: Opts) -> String {
     [(o.case, "case:"), (o.word, "ww:"), (o.regex, "regex:")].iter().filter(|m| m.0).map(|m| m.1).collect()
 }
 
-/// The whole query: the folder `scope` (only with `here`), the name words or one regex, then the type filter.
+/// The whole query: the folder `scope` (only with `here`), the name words or one regex, then the type and date filters.
 /// Case and whole word go before one `<group>`: before each word they miss the second half of `a|b` and break
 /// a quoted phrase.
 /// Names only, never file contents, so it stays an index lookup. Empty when there is nothing to look for.
@@ -182,7 +183,10 @@ pub fn compose(text: &str, o: Opts, scope: Option<&str>, folders: bool, exts: &[
     } else {
         format!("{t}{close}")
     };
-    let rest = filtered(&term, folders, exts);
+    let mut rest = filtered(&term, folders, exts);
+    if let Some(w) = o.when {
+        rest = format!("{rest} {}", w.query()).trim_start().into();
+    }
     match scope.filter(|_| o.here && !rest.is_empty()) {
         Some(dir) => format!("{} {rest}", quoted(&format!("{}\\", dir.trim_end_matches('\\')))),
         None => rest,
@@ -289,7 +293,7 @@ mod tests {
 
     #[test]
     fn search_options_become_modifiers() {
-        let o = |case, word, regex, here| Opts { case, word, regex, here };
+        let o = |case, word, regex, here| Opts { case, word, regex, here, when: None };
         let none: &[String] = &[];
         assert_eq!(compose(" foo bar ", Opts::default(), Some("C:\\x"), false, none), "foo bar");
         assert_eq!(compose("foo bar", o(true, true, false, false), None, false, none), "case:ww:<foo bar>");
@@ -302,6 +306,11 @@ mod tests {
         assert_eq!(compose("", o(false, false, false, true), Some("C:\\"), false, &["pdf".into()]), "\"C:\\\" ext:pdf");
         assert_eq!(compose("a\"b", o(true, false, true, true), None, false, none), "case:regex:\"ab\"");
         assert_eq!(compose(" ", o(false, false, false, true), Some("C:\\"), false, none), "");
+        // a date alone is something to look for
+        let when = Some(crate::when::When::Range(0, 61));
+        let dated = |here| Opts { here, when, ..Default::default() };
+        assert_eq!(compose("a", dated(false), None, false, &["rs".into()]), "a ext:rs dm:1601-01-01T00:00..1601-01-01T01:01");
+        assert_eq!(compose("", dated(true), Some("C:\\x"), false, none), "\"C:\\x\\\" dm:1601-01-01T00:00..1601-01-01T01:01");
     }
 
     #[test]

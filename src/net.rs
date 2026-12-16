@@ -35,7 +35,7 @@ pub fn is_share(path: &str) -> bool {
     path.strip_prefix("\\\\").is_some_and(|p| p.split('\\').filter(|x| !x.is_empty()).count() >= 2)
 }
 
-/// Name and type conditions of a direct search.
+/// Name, type and date conditions of a direct search.
 /// shortcut: `*` `?` only separate the parts of a word, and regex, `|`, `<>` and `name:` terms are not
 /// understood. Port them if people search unindexed folders with them.
 pub struct Want {
@@ -44,6 +44,8 @@ pub struct Want {
     opts: Opts,
     folders: bool,
     exts: Vec<String>,
+    /// file times from and up to, see When::file_times
+    time: Option<(i64, i64)>,
 }
 
 impl Want {
@@ -60,12 +62,17 @@ impl Want {
                 words.push((not, parts));
             }
         }
-        Want { words, opts, folders, exts }
+        Want { words, opts, folders, exts, time: opts.when.map(|w| w.file_times()) }
     }
 
     /// The text uses search syntax that is taken as plain words here.
     pub fn simplified(text: &str, opts: Opts) -> bool {
         opts.regex || text.contains(['|', '<', '>', ':'])
+    }
+
+    /// `time` is the file time it was last modified at.
+    pub fn in_time(&self, time: i64) -> bool {
+        self.time.is_none_or(|(a, b)| (a..b).contains(&time))
     }
 
     pub fn matches(&self, name: &str, folder: bool) -> bool {
@@ -95,9 +102,9 @@ pub struct Batch {
     pub done: bool,
 }
 
-/// Lists one folder; `each` gets (name, is a folder, is a link elsewhere) and returns false to stop.
+/// Lists one folder; `each` gets (name, is a folder, is a link elsewhere, modified at) and returns false to stop.
 /// False when the folder could not be read.
-fn list(dir: &str, mut each: impl FnMut(String, bool, bool) -> bool) -> bool {
+fn list(dir: &str, mut each: impl FnMut(String, bool, bool, i64) -> bool) -> bool {
     // the \\?\ forms take paths longer than 260 characters
     let long = match dir.strip_prefix("\\\\") {
         Some(_) if dir.starts_with("\\\\?\\") => dir.to_string(),
@@ -122,7 +129,8 @@ fn list(dir: &str, mut each: impl FnMut(String, bool, bool) -> bool) -> bool {
             let has = |a: FILE_FLAGS_AND_ATTRIBUTES| d.dwFileAttributes & a.0 != 0;
             // junctions and symbolic links (name surrogate tags) could lead round in circles
             let link = has(FILE_ATTRIBUTE_REPARSE_POINT) && d.dwReserved0 & 0x2000_0000 != 0;
-            if name != "." && name != ".." && !each(name, has(FILE_ATTRIBUTE_DIRECTORY), link) {
+            let time = (d.ftLastWriteTime.dwHighDateTime as i64) << 32 | d.ftLastWriteTime.dwLowDateTime as i64;
+            if name != "." && name != ".." && !each(name, has(FILE_ATTRIBUTE_DIRECTORY), link, time) {
                 break;
             }
             if FindNextFileW(h, &mut d).is_err() {
@@ -168,8 +176,8 @@ pub fn walk(root: &str, want: &Want, max: usize, live: impl Fn() -> bool + Sync,
             };
             // "Z:" alone means the drive's current folder
             let path = if dir.ends_with(':') { format!("{dir}\\") } else { dir.clone() };
-            let ok = list(&dir, |name, folder, link| {
-                let (deeper, hit) = (folder && !link, want.matches(&name, folder));
+            let ok = list(&dir, |name, folder, link, time| {
+                let (deeper, hit) = (folder && !link, want.in_time(time) && want.matches(&name, folder));
                 if deeper || hit {
                     let mut w = work.lock().unwrap();
                     if deeper {
@@ -285,6 +293,15 @@ mod tests {
         assert_eq!((all.folders, all.unread, all.done), (3, 0, true));
         assert_eq!(run(2, true).pop().unwrap().items.len(), 2);
         assert!(run(500, false).is_empty());
+
+        // only the files modified today; hit2 is made old
+        let old = std::time::SystemTime::now() - Duration::from_secs(3 * 86400);
+        std::fs::File::options().write(true).open(root.join("a\\hit2.txt")).unwrap().set_modified(old).unwrap();
+        let today = Opts { when: Some(crate::when::When::Preset(0)), ..Default::default() };
+        let mut names = Vec::new();
+        walk(dir, &want("hit", today, false, &[]), 500, || true, |b| names.extend(b.items.into_iter().map(|i| i.name)));
+        names.sort();
+        assert_eq!(names, ["hit1.txt", "hit3.txt"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

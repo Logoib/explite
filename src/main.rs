@@ -15,6 +15,7 @@ mod spot;
 mod sticky;
 mod theme;
 mod tray;
+mod when;
 
 use i18n::T;
 use std::cell::{Cell, RefCell};
@@ -98,6 +99,9 @@ const G_CHECK: char = '\u{E73E}';
 const G_HELP: char = '\u{E897}';
 const G_SYNC: char = '\u{E895}';
 const G_STAR: char = '\u{E735}';
+const G_LEFT: char = '\u{E76B}';
+const G_RIGHT: char = '\u{E76C}';
+const G_MINUS: char = '\u{E738}';
 
 // ---------- small Win32 helpers ----------
 
@@ -277,8 +281,9 @@ thread_local! {
     /// extensions the user added, offered by both filters
     static CUSTOM: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static CHIP_HOVER: Cell<Option<(Ui, Chip)>> = const { Cell::new(None) };
-    /// developer filter popup, its hovered cell, and when it last closed
+    /// filter popup, whether it is the date one or the developer one, its hovered cell, and when it last closed
     static POP: Cell<HWND> = Cell::new(HWND::default());
+    static POP_DATE: Cell<bool> = const { Cell::new(false) };
     static POP_HOVER: Cell<Option<usize>> = const { Cell::new(None) };
     static POP_CLOSED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     /// Current folder of each tab, keyed by tab id; written by navigation events.
@@ -3432,6 +3437,8 @@ enum Chip {
     /// the × on an added extension
     Remove(usize),
     Dev,
+    /// when the file was modified
+    Date,
     /// a search box toggle: match case, whole word, regex, this folder
     Opt(usize),
 }
@@ -3456,6 +3463,7 @@ impl Filter {
             Chip::Office(i) => self.has(everything::OFFICE[i].0),
             Chip::Custom(i) | Chip::Remove(i) => CUSTOM.with_borrow(|v| v.get(i).is_some_and(|k| self.has(k))),
             Chip::Dev => self.dev_count() > 0,
+            Chip::Date => self.opts.when.is_some(),
             Chip::Opt(i) => {
                 let mut o = self.opts;
                 *opt_mut(&mut o, i)
@@ -3471,6 +3479,7 @@ impl Filter {
                 0 => tr(T::ChipDev).into(),
                 n => format!("{} {n}", tr(T::ChipDev)),
             },
+            Chip::Date => self.opts.when.map_or_else(|| tr(T::ChipDate).into(), |w| w.label()),
             Chip::Opt(i) => opt_label(i).into(),
         }
     }
@@ -3519,7 +3528,7 @@ fn chip_layout(ui: Ui, w: i32) -> (Vec<(Chip, RECT)>, RECT, i32) {
     let mut chips = vec![Chip::Folder];
     chips.extend((0..everything::OFFICE.len()).map(Chip::Office));
     chips.extend((0..CUSTOM.with_borrow(Vec::len)).map(Chip::Custom));
-    chips.push(Chip::Dev);
+    chips.extend([Chip::Dev, Chip::Date]);
     let (h, gap) = (s(24), s(4));
     let (edge, top) = if ui == Ui::Spot { (s(16), spot::input_h() + s(8)) } else { (s(6), s(38)) };
     let (mut x, mut y) = (edge, top);
@@ -3615,13 +3624,13 @@ fn click_chip(ui: Ui, c: Chip, host: HWND, w: i32) {
                 set_cue(q, here);
             }
         }
-        Chip::Dev => {
+        Chip::Dev | Chip::Date => {
             // a click that just closed the popup (by taking the focus from it) should not reopen it
             if POP_CLOSED.get().is_some_and(|t| t.elapsed().as_millis() < 300) {
                 return;
             }
-            if let Some((_, r)) = chip_layout(ui, w).0.into_iter().find(|(k, _)| *k == Chip::Dev) {
-                open_dev_popup(ui, screen_pt(host, r.left, r.bottom + s(2)));
+            if let Some((_, r)) = chip_layout(ui, w).0.into_iter().find(|(k, _)| *k == c) {
+                open_pop(ui, c == Chip::Date, screen_pt(host, r.left, r.bottom + s(2)));
             }
             return;
         }
@@ -3720,13 +3729,22 @@ fn pop_layout() -> (Vec<RECT>, RECT, i32, i32) {
     (cells, clear, w, top + rows * ch + s(10))
 }
 
-fn open_dev_popup(ui: Ui, at: POINT) {
+fn open_pop(ui: Ui, date: bool, at: POINT) {
     let Some(main) = (if ui == Ui::Spot { Some(spot::window()) } else { app(|a| a.main) }) else { return };
-    let (_, _, w, h) = pop_layout();
+    let (w, h) = if date {
+        when::prepare(ui)
+    } else {
+        let (_, _, w, h) = pop_layout();
+        (w, h)
+    };
+    POP_DATE.set(date);
     let mut m = RECT::default();
     unsafe {
         let _ = GetWindowRect(main, &mut m);
         let x = at.x.min(m.right - w - s(8)).max(m.left);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let y = at.y.min(mi.rcWork.bottom - h).max(mi.rcWork.top);
         // shown without taking the focus, like a combo box list; clicks elsewhere close it
         let Ok(pop) = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -3734,7 +3752,7 @@ fn open_dev_popup(ui: Ui, at: POINT) {
             None,
             WS_POPUP | WS_BORDER,
             x,
-            at.y,
+            y,
             w,
             h,
             Some(main),
@@ -3756,9 +3774,15 @@ fn pop_ui() -> Ui {
     if owner.is_ok_and(|h| h == spot::window()) { Ui::Spot } else { Ui::Panel }
 }
 
-/// Toggles the popup's extension `i`, or clears them all (usize::MAX).
+/// Presses the date popup's item `i`; or toggles the developer popup's extension `i`, or clears them all (usize::MAX).
 fn pop_click(i: usize) {
     let ui = pop_ui();
+    if POP_DATE.get() {
+        if when::click(ui, i) {
+            close_pop();
+        }
+        return invalidate(POP.get());
+    }
     ui.filter().with_borrow_mut(|f| match everything::DEV.get(i) {
         Some(e) => f.toggle(e),
         None => f.on.retain(|k| !everything::DEV.contains(&k.as_str())),
@@ -3777,6 +3801,9 @@ fn close_pop() {
 }
 
 fn paint_pop(dc: HDC, rc: RECT) {
+    if POP_DATE.get() {
+        return when::paint(dc, rc, pop_ui(), POP_HOVER.get());
+    }
     let t = theme();
     let (cells, clear, _, _) = pop_layout();
     let f = pop_ui().filter().with_borrow(|f| f.clone());
@@ -3804,6 +3831,9 @@ fn paint_pop(dc: HDC, rc: RECT) {
 }
 
 fn pop_hit(x: i32, y: i32) -> Option<usize> {
+    if POP_DATE.get() {
+        return when::hit(x, y);
+    }
     let (cells, clear, _, _) = pop_layout();
     if contains(&clear, x, y) {
         return Some(usize::MAX);
@@ -3836,6 +3866,13 @@ extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 if let Some(i) = pop_hit(x, y) {
                     pop_click(i);
                 }
+            }
+            WM_MOUSEWHEEL if POP_DATE.get() => {
+                let (x, y) = lparam_xy(lp);
+                let mut p = POINT { x, y };
+                let _ = ScreenToClient(hwnd, &mut p);
+                when::wheel(pop_ui(), p.x, p.y, (wp.0 >> 16) as i16 > 0);
+                invalidate(hwnd);
             }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_DESTROY => {
@@ -5602,7 +5639,7 @@ fn main() -> Result<()> {
         // keys end up in the Everything query, so only well-formed extensions are kept
         let keep = |v: &Vec<String>| v.iter().filter_map(|k| clean_ext(k)).collect::<Vec<_>>();
         let [case, word, regex, here] = ses.opts;
-        let opts = everything::Opts { case, word, regex, here };
+        let opts = everything::Opts { case, word, regex, here, when: None }; // an old date would hide files unnoticed
         FILTER.set(Filter { folder: ses.filter.0, on: keep(&ses.filter.1), opts });
         CUSTOM.set(keep(&ses.filter.2));
         set_app_dark(theme().dark);

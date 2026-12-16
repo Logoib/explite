@@ -320,8 +320,14 @@ fn tab(back: bool) {
     invalidate(hwnd);
 }
 
-/// Keys of the open developer popup: arrows move, Space toggles, Esc closes.
+/// Keys of the open filter popup: arrows move, Space presses, Esc closes.
 fn pop_key(vk: VIRTUAL_KEY) -> bool {
+    let arrow = [(VK_LEFT, -1, 0), (VK_RIGHT, 1, 0), (VK_UP, 0, -1), (VK_DOWN, 0, 1)].into_iter().find(|a| a.0 == vk);
+    if let (true, Some((_, dx, dy))) = (POP_DATE.get(), arrow) {
+        POP_HOVER.set(Some(POP_HOVER.get().map_or(0, |i| when::neighbour(i, dx, dy))));
+        invalidate(POP.get());
+        return true;
+    }
     let (n, cols) = (everything::DEV.len() as i32, POP_COLS as i32);
     let step = match vk {
         VK_LEFT => -1,

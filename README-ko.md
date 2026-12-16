@@ -37,7 +37,7 @@
 <td width="50%" valign="top">
 <picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/search-ko-still.svg"><img src=".github/readme/search-ko.svg" width="100%" alt="검색어 네 가지를 차례로 입력하면 맞는 파일만 남는다"></picture>
 <br><b>이름만 알면 바로 찾는 검색</b><br>
-<a href="https://www.voidtools.com">Everything</a>이 들어 있어 PC 전체를 빠르게 찾습니다. pdf, docx 같은 형식으로도 거릅니다.
+<a href="https://www.voidtools.com">Everything</a>이 들어 있어 PC 전체를 빠르게 찾습니다. pdf, docx 같은 형식이나 수정한 날짜·시각으로도 거릅니다.
 </td>
 </tr>
 <tr>
