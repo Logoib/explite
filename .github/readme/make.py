@@ -9,6 +9,8 @@ FONT = "'Segoe UI','Malgun Gothic','Apple SD Gothic Neo','Noto Sans KR','Noto Sa
 THEMES = [(n, ["#" + c for c in re.findall(r"0x([0-9A-F]{6})", v)])
           for n, v in re.findall(r't\("([^"]+)", \w+, \[([^\]]+)\]', (HERE / "../../src/theme.rs").read_text("utf-8"))]
 TITLE, SIDE, BG, FG, TAB, ACCENT, INPUT = THEMES[0][1]
+# the group colours of src/groups.rs, in its order
+GROUP_COLORS = ["#" + c for c in re.findall(r"0x([0-9A-F]{6})", re.search(r"pub const COLORS[^=]*=\s*\[([^\]]+)\]", (HERE / "../../src/groups.rs").read_text("utf-8")).group(1))]
 KOREAN = False
 # every Korean text in the pictures; the file names keep the same words, so the queries match the same files
 ENGLISH = {
@@ -33,7 +35,13 @@ ENGLISH = {
     "explite 둘러보기: 화면 나누기, 칸마다 탭, 폴더 트리, 파일 검색, 어디서나 검색": "explite tour: split view, tabs in every pane, folder tree, file search, search from anywhere",
     "폴더 트리를 스크롤하면 가려진 상위 폴더가 맨 위에 쌓여 고정됩니다": "The folder tree keeps hidden parent folders pinned at the top while it scrolls",
     "검색어 조합: 띄어쓰기는 모두 포함, |는 또는, !는 제외, 따옴표는 붙은 문구": "Search words: a space means both, | either, ! without, quotes an exact phrase",
-    "다른 프로그램을 쓰다가 Ctrl+Alt+Space를 누르면 검색창이 뜹니다": "Ctrl+Alt+Space opens the search box over any program", "색상 테마 12가지": "12 color themes",
+    "다른 프로그램을 쓰다가 Ctrl+Alt+Space를 누르면 검색창이 뜹니다": "Ctrl+Alt+Space opens the search box over any program",
+    f"색상 테마 {len(THEMES)}가지": f"{len(THEMES)} color themes",
+    "탭 그룹: 탭을 묶어 이름과 색을 붙이고, 라벨을 누르면 접힙니다": "Tab groups: tabs gathered under a named, colored label that folds with a click",
+    "새 탭": "New tab", "탭 복제": "Duplicate tab", "탭 닫기": "Close tab", "새 그룹에 탭 추가": "Add tab to new group", "그룹 이름 지정": "Name this group",
+    "그룹에 새 탭": "New tab in group", "그룹 접기": "Collapse group", "클릭": "Click", "그룹 해제": "Ungroup", "그룹 닫기": "Close group",
+    "탭을 오른쪽 클릭해": "Right-click a tab", "새 그룹을 만들고": "to start a group", "이름을 붙이고": "Give it a name", "색을 고릅니다": "and pick a color",
+    "탭을 더 넣으면": "Tabs you add", "같은 색 밑줄로 묶입니다": "share its color line", "라벨을 누르면 접혀서": "Click the label to fold", "탭 개수만 남습니다": "it down to a tab count",
 }
 
 
@@ -210,19 +218,28 @@ def window(w, h, lit=None):
     return "".join(o)
 
 
-def pane(tabs, path, items, on=False):
-    """Contents of one pane, drawn from its own corner; the caller crops it."""
+PANE_R = 8  # pane_radius() in src/main.rs
+
+
+def round_tab(w, fill):
+    """The open tab of a round-tab theme, `w` wide from x 0 on a strip 38 high: round on top, standing 6 below the
+    strip's top as in tab_top(), with Chrome's curved feet flowing into the row below (src/main.rs, paint_tabs)."""
+    return (f'<path d="M-8 38A8 8 0 0 0 0 30V38Z" fill="{fill}"/><path d="M{w + 8:g} 38A8 8 0 0 1 {w:g} 30V38Z" fill="{fill}"/>'
+            + rect(0, 6, w, 40, fill, 8))  # its lower corners fall below the strip, in the white address row
+
+
+def pane(tabs, path, items):
+    """Contents of one pane with round tabs, drawn from its own corner; the caller crops it. The pane's outline,
+    not an accent line, shows which pane is active."""
     o = [rect(0, 0, 900, 900, BG), rect(0, 0, 900, 38, "#EDEDED")]
-    x = 0
+    x = 8
     for i, t in enumerate(tabs):
         w = 96
         if i == 0:
-            o.append(rect(x, 0, w, 38, BG))
-            if on:
-                o.append(rect(x, 0, w, 2.5, ACCENT))
-        o.append(text(x + 14, 25, t, 14, FG if i == 0 else DIM))
+            o.append(f'<g transform="translate({x} 0)">{round_tab(w, BG)}</g>')
+        o.append(text(x + 14, 27, t, 14, FG if i == 0 else DIM))
         x += w
-    o.append(text(x + 12, 25, "+", 16, DIM))
+    o.append(text(x + 12, 27, "+", 16, DIM))
     o.append(f'<path d="M24 52l-7 7 7 7M17 59h15M50 52l7 7-7 7M57 59H42M76 66V52M69 59l7-7 7 7" fill="none" stroke="{FG}" stroke-width="1.400"/>')
     o += [rect(98, 46, 900, 27, BG, 0, LINE), text(107, 64, path, 13.5, FG), rect(0, 80, 900, 1, LINE)]
     o += [entry(16, 106 + 27 * i, n, 14.5) for i, n in enumerate(items)]
@@ -267,8 +284,8 @@ def tour(still=None):
     ]
     for i, (tabs, path, items, xs, ys, ws, hs) in enumerate(panes):
         size = {"width": v(*ws), "height": v(*hs)}
-        edge = p.el("rect", "", size, fill="none", stroke=ACCENT if i == 0 else LINE, stroke_width=1.5)
-        frame.append(p.el("g", p.clip(pane(tabs, path, items, i == 0), 0, 0, 0, 0, anims=size) + edge, {"transform": v(*zip(xs, ys))}))
+        edge = p.el("rect", "", size, fill="none", stroke=ACCENT if i == 0 else LINE, stroke_width=1.5, rx=PANE_R)
+        frame.append(p.el("g", p.clip(pane(tabs, path, items), 0, 0, 0, 0, PANE_R, anims=size) + edge, {"transform": v(*zip(xs, ys))}))
     # search panel
     sx = 892
     s0, s1 = at(3, 0.8), at(4, 4.1)
@@ -374,19 +391,113 @@ def anywhere_card(still=None):
 
 def theme_card(still=None):
     each = 1.5
-    p = card(each * len(THEMES), "색상 테마 12가지", still)
-    col = lambda i, f=lambda c: c: [k for n, (_, c) in enumerate(THEMES) for k in ((n * each, f(c[i])), ((n + 1) * each - 0.35, f(c[i])))] + [(p.dur, f(THEMES[0][1][i]))]
+    p = card(each * len(THEMES), f"색상 테마 {len(THEMES)}가지", still)
+    per = lambda f: [k for n, (name, c) in enumerate(THEMES) for k in ((n * each, f(name, c)), ((n + 1) * each - 0.35, f(name, c)))] + [(p.dur, f(*THEMES[0]))]
+    col = lambda i: per(lambda _, c: c[i])
+    # round tabs and pane corners, except under Neo-Brutalism, which keeps them square (round_ui in src/main.rs)
+    shape = lambda round_, square=0: per(lambda name, _: square if name == "Neo-Brutalism" else round_)
     box = lambda x, y, w, h, i, r=0: p.el("rect", "", {"fill": col(i)}, x=x, y=y, width=w, height=h, rx=r)
     o = [box(20, 20, 600, 312, 0), box(20, 62, 150, 270, 1)]
     for px in (178, 400):
-        o += [box(px, 62, 212, 262, 2), box(px, 62, 212, 30, 4), box(px, 62, 74, 30, 2), box(px + 10, 100, 192, 22, 6)]
-        o += [folder(px + 14, 136 + 30 * i) + p.el("rect", "", {"fill": col(3)}, x=px + 42, y=140 + 30 * i, width=w, height=8, rx=4, opacity=.75) for i, w in enumerate((92, 120, 70, 104, 84))]
-    o += [box(178, 62, 74, 3, 5), box(34, 32, 22, 18, 5, 4)]
+        q = [box(px, 62, 212, 262, 2), box(px, 62, 212, 30, 4)]
+        # the open tab: round on top, standing below the strip's top, with curved feet; or a plain square
+        q.append(p.el("rect", "", {"fill": col(2), "rx": shape(6), "y": shape(66, 62)}, x=px + 6, width=74, height=60))
+        feet = f"M{px} 92A6 6 0 0 0 {px + 6} 86V92ZM{px + 86} 92A6 6 0 0 1 {px + 80} 86V92Z"
+        q.append(p.el("path", "", {"fill": col(2), "opacity": shape(1)}, d=feet))
+        q.append(box(px + 10, 100, 192, 22, 6))
+        q += [folder(px + 14, 136 + 30 * i) + p.el("rect", "", {"fill": col(3)}, x=px + 42, y=140 + 30 * i, width=w, height=8, rx=4, opacity=.75) for i, w in enumerate((92, 120, 70, 104, 84))]
+        o.append(p.clip("".join(q), px, 62, 212, 262, 0, anims={"rx": shape(6)}))
+    o += [box(34, 32, 22, 18, 5, 4)]
     o += [p.el("rect", "", {"fill": col(3)}, x=66 + 30 * i, y=33, width=20, height=16, rx=3, opacity=.45) for i in range(4)]
     o += [folder(34 + 14 * (i % 3), 78 + 30 * i, .9) + p.el("rect", "", {"fill": col(3)}, x=58 + 14 * (i % 3), y=82 + 30 * i, width=62, height=8, rx=4, opacity=.6) for i in range(8)]
     p.add(p.clip("".join(o), 20, 20, 600, 312, 8), rect(20, 20, 600, 312, "none", 8, "#B5B5B5"))
     for i, (name, _) in enumerate(THEMES):
         p.add(p.shown(text(320, 368, name, 19, "#1F1F1F", 700, "middle"), [(i * each, (i + 1) * each)], step=True))
+    return p.svg()
+
+
+def width(s, size):
+    """About how wide `s` sets at `size` in the picture's language."""
+    return sum(size * (1.0 if "가" <= ch <= "힣" else 0.3 if ch == " " else 0.56) for ch in tr(s))
+
+
+def groups_card(still=None):
+    """A group made from a tab's menu, named and colored on its card, grown, folded down to a count and opened again,
+    drawn the way src/main.rs paints the strip with round tabs."""
+    p = card(15, "탭 그룹: 탭을 묶어 이름과 색을 붙이고, 라벨을 누르면 접힙니다", still)
+    tabs, name = ["도면", "계산서", "배치도", "견적", "사양서"], "배관 설계"
+    grey, blue = GROUP_COLORS[0], GROUP_COLORS[1]
+    TW, X0 = 88, 8
+    cw = width(name, 13.5) + 28
+    cwf = cw + 16  # a folded label adds the count badge
+    S0, S1, S2 = ([X0 + lead + TW * i for i in range(5)] for lead in (0, 28, cw))
+    S5 = [X0 + cw] * 3 + [X0 + cwf, X0 + cwf + TW]
+    plan = [(0, S0), (2.3, S1), (4.0, S2), (9.6, S5), (12.6, S2), (13.8, S0)]
+    lift = {1: (6.6, 7.3), 2: (7.8, 8.5)}
+
+    def moves(i):
+        keys = []
+        for k, (t, s) in enumerate(plan):
+            keys += [(t, (s[i], 0))] if k == 0 else [(t, (plan[k - 1][1][i], 0)), (t + 0.3, (s[i], 0))]
+        if i in lift:
+            a, b = lift[i]
+            keys += [(a, (S2[i], 0)), (a + 0.2, (S2[i], -4)), (b - 0.2, (S2[i], -4)), (b, (S2[i], 0))]
+        return keys
+
+    o = []
+    # the pane: the open tab's folder below the strip; folding the open tab's group opens 견적
+    one = [(0, 9.6), (12.6, p.dur)]
+    o.append(p.shown(pane([], "D:\\프로젝트\\2026\\배관 설계\\도면", ["배치도", "상세도", "배관_평면도.dwg", "배관_단면도.dwg", "도면 목록.xlsx"]), one, step=True))
+    o.append(p.shown(pane([], "D:\\프로젝트\\2026\\펌프 교체\\견적", ["견적서_A사.pdf", "견적서_B사.pdf", "비교표.xlsx", "사양서.docx"]), [(9.6, 12.6)], step=True))
+    o.append(rect(0, 0, 600, 38, "#EDEDED"))
+    # an open group is underlined in its color from its label to its last tab; drawn first, so the round
+    # open tab and its feet break the line as they do on screen
+    color = {"fill": [(0, grey), (4.6, grey), (4.8, blue), (13.9, blue), (14.2, grey)]}
+    end = lambda s, k: s[k] + TW - 2 - (X0 + 6)
+    line = {**color, "width": [(2.3, end(S1, 0)), (4.0, end(S1, 0)), (4.3, end(S2, 0)), (7.1, end(S2, 0)), (7.3, end(S2, 1)), (8.3, end(S2, 1)), (8.5, end(S2, 2))]}
+    o.append(p.shown(p.el("rect", "", line, x=X0 + 6, y=36, height=2), [(2.3, 9.6), (12.75, 13.8)], 0.2))
+    for i, t in enumerate(tabs):
+        cur = one if i == 0 else [(9.6, 12.6)] if i == 3 else []
+        rest = [(0, p.dur)] if not cur else [(9.6, 12.6)] if i == 0 else [(0, 9.6), (12.6, p.dur)]
+        body = p.shown(rect(TW - 1, 14, 1, 16, LINE) + text(14, 26.5, t, 13.5, DIM), rest, step=True)
+        if cur:
+            body += p.shown(f'<g transform="translate(2 0)">{round_tab(TW - 4, BG)}</g>' + text(14, 26.5, t, 13.5, FG), cur, step=True)
+        if i < 3:
+            body = p.shown(body, [(0, 9.6), (12.75, p.dur)], 0.2)
+        o.append(p.el("g", body, {"transform": moves(i)}))
+    plus = [(0, X0 + 5 * TW + 12), (2.3, X0 + 5 * TW + 12), (2.6, X0 + 28 + 5 * TW + 12), (4.0, X0 + 28 + 5 * TW + 12), (4.3, X0 + cw + 5 * TW + 12),
+            (9.6, X0 + cw + 5 * TW + 12), (9.9, X0 + cwf + 2 * TW + 12), (12.6, X0 + cwf + 2 * TW + 12), (12.9, X0 + cw + 5 * TW + 12),
+            (13.8, X0 + cw + 5 * TW + 12), (14.1, X0 + 5 * TW + 12)]
+    o.append(p.el("g", text(0, 27, "+", 16, DIM), {"transform": [(t, (x, 0)) for t, x in plus]}))
+    # the label: a dot while it has no name, then a pill in the group's color; folded, it counts its tabs.
+    # It sits mid-way between the round tabs' top and the strip's foot, as in paint_tabs
+    o.append(p.shown(rect(X0 + 8, 16, 12, 12, grey, 6), [(2.3, 4.0)], 0.15))
+    pill = p.el("rect", "", {**color, "width": [(4.0, cw - 12), (9.6, cw - 12), (9.9, cwf - 12), (12.6, cwf - 12), (12.9, cw - 12)]}, x=X0 + 6, y=11, height=22, rx=11)
+    badge = rect(X0 + cwf - 25, 14, 16, 16, "#FFFFFF", 8) + text(X0 + cwf - 17, 26.5, "3", 12, blue, 700, "middle")
+    o.append(p.shown(pill + text(X0 + 15, 26.5, name, 13.5, "#FFFFFF", 600) + p.shown(badge, [(9.75, 12.6)], 0.15), [(4.0, 13.8)], 0.2))
+    # the tab's menu
+    mx, my = X0 + 20, 30
+    menu = [rect(mx, my + 4, 236, 132, "#000000", 6, opacity=.14), rect(mx, my, 236, 132, "#FFFFFF", 6, LINE)]
+    for k, (s, key) in enumerate((("새 탭", "Ctrl+T"), ("탭 복제", ""), ("탭 닫기", "Ctrl+W"))):
+        menu += [text(mx + 16, my + 26 + 28 * k, s, 13.5), text(mx + 222, my + 26 + 28 * k, key, 12.5, DIM, 400, "end")]
+    menu += [rect(mx + 8, my + 92, 220, 1, LINE), p.shown(rect(mx + 4, my + 99, 228, 28, SEL, 4), [(1.5, 2.3)], step=True), text(mx + 16, my + 118, "새 그룹에 탭 추가", 13.5)]
+    o.append(p.shown("".join(menu), [(1.0, 2.3)], 0.15))
+    # the group's card: its name, its color, its actions
+    cx, cy = X0 + 2, 44
+    c = [rect(cx, cy + 4, 262, 204, "#000000", 6, opacity=.14), rect(cx, cy, 262, 204, BG, 6, LINE), rect(cx + 12, cy + 12, 238, 32, "#FFFFFF", 16, ACCENT, 1.5)]
+    c += [p.shown(text(cx + 26, cy + 33, "그룹 이름 지정", 14, DIM), [(2.5, 3.0)], step=True), typed(p, cx + 26, cy + 33, name, 3.0, 6.2, 14, 0.16)]
+    for i, col in enumerate(GROUP_COLORS):
+        x, y = cx + 23 + i * 27, cy + 64
+        c.append(f'<circle cx="{x:g}" cy="{y}" r="8" fill="{col}"/>')
+        if col in (grey, blue):
+            ring = f'<circle cx="{x:g}" cy="{y}" r="10" fill="{col}"/><circle cx="{x:g}" cy="{y}" r="8" fill="{BG}"/><circle cx="{x:g}" cy="{y}" r="6" fill="{col}"/>'
+            c.append(p.shown(ring, [(2.5, 4.6)] if col == grey else [(4.6, 6.2)], step=True))
+    c += [rect(cx, cy + 84, 262, 1, LINE), text(cx + 20, cy + 108, "그룹에 새 탭", 13.5), text(cx + 20, cy + 134, "그룹 접기", 13.5), text(cx + 248, cy + 134, "클릭", 12.5, DIM, 400, "end"),
+          rect(cx, cy + 146, 262, 1, LINE), text(cx + 20, cy + 170, "그룹 해제", 13.5), text(cx + 20, cy + 194, "그룹 닫기", 13.5)]
+    o.append(p.shown("".join(c), [(2.5, 6.2)], 0.2))
+    p.add(p.clip(f'<g transform="translate(20 20)">{"".join(o)}</g>', 20, 20, 600, 260, 8), rect(20, 20, 600, 260, "none", 8, "#C4C4C4"))
+    for a, b, one_, two in ((0, 2.3, "탭을 오른쪽 클릭해", "새 그룹을 만들고"), (2.3, 6.2, "이름을 붙이고", "색을 고릅니다"), (6.2, 9.4, "탭을 더 넣으면", "같은 색 밑줄로 묶입니다"), (9.4, p.dur, "라벨을 누르면 접혀서", "탭 개수만 남습니다")):
+        p.add(p.shown(text(40, 326, one_, 19, "#1F1F1F", 700) + text(40, 356, two, 19, "#1F1F1F", 700), [(a, b)], 0.1))
     return p.svg()
 
 
@@ -402,7 +513,7 @@ def logo():
 
 if __name__ == "__main__":
     for KOREAN, lang in ((False, ""), (True, "-ko")):
-        for name, f, t in (("tour", tour, 3.6), ("tree", tree_card, 5), ("search", search_card, 2.5), ("anywhere", anywhere_card, 5), ("themes", theme_card, 1)):
+        for name, f, t in (("tour", tour, 3.6), ("tree", tree_card, 5), ("search", search_card, 2.5), ("anywhere", anywhere_card, 5), ("themes", theme_card, 1), ("groups", groups_card, 9.0)):
             (HERE / f"{name}{lang}.svg").write_text(f(), "utf-8")
             (HERE / f"{name}{lang}-still.svg").write_text(f(t), "utf-8")
     (HERE / "logo.svg").write_text(logo(), "utf-8")
