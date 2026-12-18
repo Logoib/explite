@@ -30,30 +30,31 @@ A short tour opens on the first run, and the `?` button at the top right brings 
 <table>
 <tr>
 <td width="50%" valign="top">
-<picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/tree-still.svg"><img src=".github/readme/tree.svg" width="100%" alt="As the folder tree scrolls, parent folders stack up at the top"></picture>
-<br><b>A folder tree that keeps your place</b><br>
-Scroll as far as you like: the parent folders stay at the top. Click one to go there.
+<picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/groups-still.svg"><img src=".github/readme/groups.svg" width="100%" alt="A tab becomes a group with a name and a color, more tabs join it, and a click on its label folds it down to a tab count"></picture>
+<br><b>Tab groups, as in Chrome</b><br>
+Right-click a tab to start a group, then name it and pick a color. Click the group's label to fold it down to a count of its tabs.
 </td>
 <td width="50%" valign="top">
 <picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/search-still.svg"><img src=".github/readme/search.svg" width="100%" alt="Four searches typed in turn, each leaving only the files that match"></picture>
 <br><b>Find any file by name</b><br>
-<a href="https://www.voidtools.com">Everything</a> is built in and searches the whole PC quickly. Narrow results by type, such as pdf or docx, or by the date and time modified.
+<a href="https://www.voidtools.com">Everything</a> is built in and searches the whole PC quickly. Narrow results by type, such as pdf or docx, or by date modified: today, the last 7 days, or a range of days on a calendar.
 </td>
 </tr>
 <tr>
+<td valign="top">
+<picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/tree-still.svg"><img src=".github/readme/tree.svg" width="100%" alt="As the folder tree scrolls, parent folders stack up at the top"></picture>
+<br><b>A folder tree that keeps your place</b><br>
+Scroll as far as you like: the parent folders stay at the top. Click one to go there.
+</td>
 <td valign="top">
 <picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/anywhere-still.svg"><img src=".github/readme/anywhere.svg" width="100%" alt="A search box opens over another program and finds a file"></picture>
 <br><b>Search from any program</b><br>
 Press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> and the search box opens over whatever you are doing.
 </td>
-<td valign="top">
-<picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/themes-still.svg"><img src=".github/readme/themes.svg" width="100%" alt="The window changes through 12 color themes"></picture>
-<br><b>12 color themes</b><br>
-Four light and eight dark. Switch in Settings.
-</td>
 </tr>
 </table>
 
+- **13 color themes**: five light and eight dark, Neo-Brutalism among them. Tab corners can be round or square.
 - **The menus and icons you know**: folder views come from Windows itself, so the right-click menu is the one you already use.
 - **WSL and network folders**: type the address to open one. Register network and cloud folders in Settings to search them too; the first index takes longer the more folders there are.
 - **9 languages**: English, Korean, Japanese, Chinese (Simplified and Traditional), French, German, Spanish and Italian

@@ -6,3 +6,5 @@ docs/
 .litclaude/
 # not used by the build
 vendor/everything/Everything.lng
+# readme-studio working files (fact records, previews)
+.readme-studio/
