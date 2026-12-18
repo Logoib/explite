@@ -121,6 +121,15 @@ table! {
     TabDup => ["탭 복제", "Duplicate tab", "タブを複製", "复制标签页", "複製索引標籤", "Dupliquer l'onglet", "Tab duplizieren", "Duplicar pestaña", "Duplica scheda"],
     TabRename => ["탭 이름 바꾸기\t더블클릭", "Rename tab\tDouble-click", "タブ名を変更\tダブルクリック", "重命名标签页\t双击", "重新命名索引標籤\t按兩下", "Renommer l'onglet\tDouble-clic", "Tab umbenennen\tDoppelklick", "Cambiar nombre\tDoble clic", "Rinomina scheda\tDoppio clic"],
     TabResetName => ["이름 초기화", "Reset name", "名前をリセット", "恢复名称", "重設名稱", "Réinitialiser le nom", "Namen zurücksetzen", "Restablecer nombre", "Ripristina nome"],
+    TabToNewGroup => ["새 그룹에 탭 추가", "Add tab to new group", "新しいグループにタブを追加", "将标签页添加到新组", "將索引標籤新增至新群組", "Ajouter l'onglet à un nouveau groupe", "Tab zu neuer Gruppe hinzufügen", "Añadir pestaña a un grupo nuevo", "Aggiungi scheda a un nuovo gruppo"],
+    TabToGroup => ["그룹에 추가: {name}", "Add to group: {name}", "グループに追加: {name}", "添加到组: {name}", "新增至群組: {name}", "Ajouter au groupe : {name}", "Zur Gruppe hinzufügen: {name}", "Añadir al grupo: {name}", "Aggiungi al gruppo: {name}"],
+    TabUngroup => ["그룹에서 제거", "Remove from group", "グループから削除", "从组中移除", "從群組中移除", "Retirer du groupe", "Aus Gruppe entfernen", "Quitar del grupo", "Rimuovi dal gruppo"],
+    GroupNewTab => ["그룹에 새 탭", "New tab in group", "グループに新しいタブ", "在组中新建标签页", "在群組中新增索引標籤", "Nouvel onglet dans le groupe", "Neuer Tab in Gruppe", "Nueva pestaña en el grupo", "Nuova scheda nel gruppo"],
+    GroupName => ["그룹 이름 지정", "Name this group", "グループに名前を付ける", "为此组命名", "為此群組命名", "Nommer ce groupe", "Gruppe benennen", "Asignar nombre al grupo", "Assegna un nome al gruppo"],
+    GroupFold => ["그룹 접기\t클릭", "Collapse group\tClick", "グループを折りたたむ\tクリック", "折叠组\t单击", "摺疊群組\t按一下", "Réduire le groupe\tClic", "Gruppe minimieren\tKlick", "Contraer grupo\tClic", "Comprimi gruppo\tClic"],
+    GroupUnfold => ["그룹 펼치기\t클릭", "Expand group\tClick", "グループを展開\tクリック", "展开组\t单击", "展開群組\t按一下", "Développer le groupe\tClic", "Gruppe maximieren\tKlick", "Expandir grupo\tClic", "Espandi gruppo\tClic"],
+    GroupUngroup => ["그룹 해제", "Ungroup", "グループ解除", "取消分组", "取消群組", "Dissocier le groupe", "Gruppierung aufheben", "Desagrupar", "Separa gruppo"],
+    GroupClose => ["그룹 닫기", "Close group", "グループを閉じる", "关闭组", "關閉群組", "Fermer le groupe", "Gruppe schließen", "Cerrar grupo", "Chiudi gruppo"],
     TabClose => ["탭 닫기", "Close tab", "タブを閉じる", "关闭标签页", "關閉索引標籤", "Fermer l'onglet", "Tab schließen", "Cerrar pestaña", "Chiudi scheda"],
 
     TabReopen => ["닫은 탭 다시 열기", "Reopen closed tab", "閉じたタブを開き直す", "重新打开关闭的标签页", "重新開啟已關閉的索引標籤", "Rouvrir l'onglet fermé", "Geschlossenen Tab wieder öffnen", "Reabrir pestaña cerrada", "Riapri scheda chiusa"],
@@ -172,6 +181,9 @@ table! {
     PageSearch => ["파일 검색 설정", "File search", "ファイル検索", "文件搜索", "檔案搜尋", "Recherche de fichiers", "Dateisuche", "Búsqueda de archivos", "Ricerca file"],
     PageLang => ["언어", "Language", "言語", "语言", "語言", "Langue", "Sprache", "Idioma", "Lingua"],
     PagePerf => ["성능", "Performance", "パフォーマンス", "性能", "效能", "Performances", "Leistung", "Rendimiento", "Prestazioni"],
+    TabCorner => ["탭 모서리", "Tab corners", "タブの角", "标签页边角", "索引標籤邊角", "Coins des onglets", "Tab-Ecken", "Esquinas de pestañas", "Angoli delle schede"],
+    CornerSquare => ["각지게", "Square", "角ばった", "直角", "直角", "Carrés", "Eckig", "Rectas", "Squadrati"],
+    CornerRound => ["둥글게", "Round", "丸い", "圆角", "圓角", "Arrondis", "Rund", "Redondeadas", "Arrotondati"],
     Motion => ["애니메이션", "Animations", "アニメーション", "动画", "動畫", "Animations", "Animationen", "Animaciones", "Animazioni"],
     MotionNote => ["저사양 PC이거나 가볍게 쓰고 싶으시면 애니메이션 옵션을 꺼 주세요.", "On a low-end PC, or for a lighter feel, turn Animations off.", "低スペックの PC や軽く使いたい場合は、アニメーションをオフにしてください。", "如果电脑配置较低或希望更轻快，请关闭动画。", "如果電腦規格較低或想要更輕快，請關閉動畫。", "Sur un PC peu puissant, ou pour plus de légèreté, désactivez les animations.", "Auf einem schwachen PC oder für ein leichteres Gefühl Animationen ausschalten.", "En un PC poco potente, o para un uso más ligero, desactiva las animaciones.", "Su un PC poco potente, o per un uso più leggero, disattiva le animazioni."],
     LangNote => ["explite 화면 글자의 언어입니다. 폴더 목록과 오른쪽 클릭 메뉴는 Windows 언어를 따릅니다.", "Language of explite's own text. Folder views and right-click menus follow the Windows language.", "explite の画面の言語です。フォルダーの表示と右クリック メニューは Windows の言語に従います。", "explite 界面文字的语言。文件夹视图和右键菜单跟随 Windows 语言。", "explite 介面文字的語言。資料夾檢視和右鍵功能表會跟隨 Windows 語言。", "Langue des textes d'explite. Les dossiers et les menus contextuels suivent la langue de Windows.", "Sprache der explite-Texte. Ordneransichten und Kontextmenüs folgen der Windows-Sprache.", "Idioma de los textos de explite. Las carpetas y los menús contextuales siguen el idioma de Windows.", "Lingua dei testi di explite. Le cartelle e i menu contestuali seguono la lingua di Windows."],
@@ -257,7 +269,7 @@ mod tests {
         }
         assert!(TABLE.iter().flatten().all(|s| !s.is_empty()));
         // placeholders survive translation
-        for t in [T::TipSplit, T::Count, T::PaneN, T::InFolder, T::WalkOn, T::WalkDone, T::WalkUnread, T::NetSeen, T::KeyTaken] {
+        for t in [T::TipSplit, T::Count, T::PaneN, T::InFolder, T::WalkOn, T::WalkDone, T::WalkUnread, T::NetSeen, T::KeyTaken, T::TabToGroup] {
             let marks = |s: &str| (s.matches("{n}").count(), s.matches("{name}").count());
             assert!(TABLE[t as usize].iter().all(|s| marks(s) == marks(TABLE[t as usize][0])), "{t:?}");
         }

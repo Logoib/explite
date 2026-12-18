@@ -19,7 +19,7 @@ const fn t(name: &'static str, dark: bool, c: [u32; 7]) -> Theme {
 }
 
 //                                      title     side      bg        fg        tab       accent    input
-pub const THEMES: [Theme; 12] = [
+pub const THEMES: [Theme; 13] = [
     t("Light Modern", false, [0xF8F8F8, 0xF8F8F8, 0xFFFFFF, 0x3B3B3B, 0xF0F0F0, 0x005FB8, 0xFFFFFF]),
     t("Dark Modern", true, [0x181818, 0x181818, 0x1F1F1F, 0xCCCCCC, 0x181818, 0x0078D4, 0x313131]),
     t("Light+", false, [0xDDDDDD, 0xF3F3F3, 0xFFFFFF, 0x333333, 0xECECEC, 0x007ACC, 0xFFFFFF]),
@@ -32,6 +32,8 @@ pub const THEMES: [Theme; 12] = [
     t("Tomorrow Night Blue", true, [0x001126, 0x001C40, 0x002451, 0xFFFFFF, 0x001C40, 0xBBDAFF, 0x001733]),
     t("Kimbie Dark", true, [0x423523, 0x362712, 0x221A0F, 0xD3AF86, 0x131510, 0xA57A4C, 0x51412C]),
     t("Red", true, [0x770000, 0x330000, 0x390000, 0xF8F8F8, 0x300A0A, 0xFF6666, 0x580000]),
+    // the stt-live-rs neo-brutalism style
+    t("Neo-Brutalism", false, [0xFFE14D, 0xFFE14D, 0xFFFFFF, 0x000000, 0xFFF4B8, 0xFF70A6, 0xFFFFFF]),
 ];
 
 /// Index of the theme with this name, or 0 (Light Modern).
@@ -63,10 +65,16 @@ impl Theme {
         mix(self.title, self.fg, 0.14)
     }
     pub fn border(&self) -> u32 {
+        // neo-brutalism draws its rules in solid black
+        if self.brutal() { return 0x000000 }
         mix(self.bg, self.fg, 0.16)
     }
     pub fn dim(&self) -> u32 {
         mix(self.fg, self.bg, 0.35)
+    }
+    /// Square corners, thick black rules and hard shadows, whatever the corner setting says.
+    pub fn brutal(&self) -> bool {
+        self.name == "Neo-Brutalism"
     }
     /// Text color readable on the accent color.
     pub fn on_accent(&self) -> u32 {

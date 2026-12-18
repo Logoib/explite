@@ -6,9 +6,11 @@
 mod anim;
 mod comp;
 mod everything;
+mod groups;
 mod i18n;
 mod keys;
 mod layout;
+mod maildrop;
 mod net;
 mod session;
 mod spot;
@@ -17,9 +19,11 @@ mod theme;
 mod tray;
 mod when;
 
+use groups::{Group, Item};
 use i18n::T;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use windows::Win32::Foundation::*;
@@ -79,6 +83,8 @@ const TIMER_ANIM: usize = 6;
 const TIMER_PILL: usize = 7;
 /// Quick access changed a moment ago
 const TIMER_QUICK: usize = 10;
+/// a tab group is folding or opening (on the pane)
+const TIMER_FOLD: usize = 11;
 const ID_OPEN: u16 = 203;
 
 // Segoe Fluent Icons / Segoe MDL2 Assets code points.
@@ -247,6 +253,8 @@ thread_local! {
     static WALK_Q: RefCell<String> = const { RefCell::new(String::new()) };
     /// the user's "Animations" setting
     static MOTION: Cell<bool> = const { Cell::new(true) };
+    /// tabs and group labels with round corners, or square ones
+    static ROUND_TABS: Cell<bool> = const { Cell::new(true) };
     /// keys of each keys::ACTS action
     static KEYS: RefCell<Vec<[u32; 2]>> = RefCell::new(keys::defaults());
     static SET: RefCell<SetUi> = RefCell::new(SetUi::default());
@@ -286,6 +294,10 @@ thread_local! {
     static POP_DATE: Cell<bool> = const { Cell::new(false) };
     static POP_HOVER: Cell<Option<usize>> = const { Cell::new(None) };
     static POP_CLOSED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    /// group card, the (pane, group) it shows, and its hovered dot or row
+    static CARD: Cell<HWND> = Cell::new(HWND::default());
+    static CARD_OF: Cell<(usize, u32)> = const { Cell::new((0, 0)) };
+    static CARD_HOVER: Cell<Option<usize>> = const { Cell::new(None) };
     /// Current folder of each tab, keyed by tab id; written by navigation events.
     static NAVS: RefCell<HashMap<usize, Nav>> = RefCell::new(HashMap::new());
     static NEXT_TAB: Cell<usize> = const { Cell::new(1) };
@@ -311,11 +323,22 @@ fn title_h() -> i32 {
 fn tab_h() -> i32 {
     s(34)
 }
+/// Where a tab's body starts: round tabs stand a little below the top of the strip, as in Chrome.
+fn tab_top() -> i32 {
+    if round_ui() { s(6) } else { 0 }
+}
+/// Round tabs and panes: the setting, unless the theme insists on square corners.
+fn round_ui() -> bool {
+    ROUND_TABS.get() && !theme().brutal()
+}
 fn addr_h() -> i32 {
     s(32)
 }
+fn pane_radius() -> i32 {
+    s(8)
+}
 fn gap() -> i32 {
-    s(6)
+    if theme().brutal() { s(12) } else { s(6) }
 }
 
 fn make_font(height: i32, face: PCWSTR) -> HFONT {
@@ -679,6 +702,10 @@ fn apply_theme(i: usize) {
                 style_view(&v);
             }
         }
+    }
+    // gaps, margins and pane corners differ by theme
+    relayout();
+    unsafe {
         let _ = RedrawWindow(Some(main), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     }
 }
@@ -709,7 +736,8 @@ fn round(dc: HDC, r: RECT, rgb: u32) {
         SelectObject(dc, GetStockObject(DC_PEN));
         SetDCBrushColor(dc, cr(rgb));
         SetDCPenColor(dc, cr(rgb));
-        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, s(8), s(8));
+        let k = if theme().brutal() { 0 } else { s(8) };
+        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, k, k);
     }
 }
 
@@ -806,7 +834,8 @@ fn buffered(hwnd: HWND, f: impl FnOnce(HDC, RECT)) {
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         let mem = CreateCompatibleDC(Some(dc));
-        let bmp = CreateCompatibleBitmap(dc, rc.right.max(1), rc.bottom.max(1));
+        let (w, h) = (rc.right.max(1), rc.bottom.max(1));
+        let bmp = CreateCompatibleBitmap(dc, w, h);
         let old = SelectObject(mem, bmp.into());
         f(mem, rc);
         let _ = BitBlt(dc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
@@ -1153,9 +1182,8 @@ fn with_keys(text: &str, a: keys::Act, open: &str, close: &str) -> String {
     if k.is_empty() { text.into() } else { format!("{text}{open}{k}{close}") }
 }
 
-/// Buttons beside each pane's address box: navigation on the left, file actions on the right.
-const PANE_LEFT: [Cmd; 3] = [Cmd::Back, Cmd::Forward, Cmd::Up];
-const PANE_RIGHT: [Cmd; 3] = [Cmd::NewFolder, Cmd::View, Cmd::Refresh];
+/// Buttons left of each pane's address box, in this order.
+const PANE_BTNS: [Cmd; 6] = [Cmd::Back, Cmd::Forward, Cmd::Up, Cmd::Refresh, Cmd::View, Cmd::NewFolder];
 
 fn pane_glyph(c: Cmd) -> char {
     match c {
@@ -1168,14 +1196,14 @@ fn pane_glyph(c: Cmd) -> char {
     }
 }
 
-/// Address row of a pane `w` wide: its buttons and the address box between them.
+/// Address row of a pane `w` wide: its buttons, then the address box filling the rest.
 fn addr_row(w: i32) -> (Vec<(Cmd, RECT)>, RECT) {
     let (th, ah, bw, bh) = (tab_h(), addr_h(), s(26), s(24));
     let y = th + (ah - bh) / 2;
     let at = |x: i32| RECT { left: x, top: y, right: x + bw, bottom: y + bh };
-    let mut v: Vec<(Cmd, RECT)> = PANE_LEFT.iter().enumerate().map(|(i, c)| (*c, at(s(4) + i as i32 * bw))).collect();
-    v.extend(PANE_RIGHT.iter().enumerate().map(|(i, c)| (*c, at(w - s(4) - (3 - i as i32) * bw))));
-    let bx = RECT { left: s(10) + 3 * bw, top: th + s(4), right: w - s(10) - 3 * bw, bottom: th + ah - s(4) };
+    let v: Vec<(Cmd, RECT)> = PANE_BTNS.iter().enumerate().map(|(i, c)| (*c, at(s(4) + i as i32 * bw))).collect();
+    let n = PANE_BTNS.len() as i32;
+    let bx = RECT { left: s(10) + n * bw, top: th + s(4), right: w - s(6), bottom: th + ah - s(4) };
     (v, bx)
 }
 
@@ -1185,6 +1213,7 @@ struct Tab {
     cookie: u32,
     id: usize,
     name: Option<String>,
+    group: Option<u32>,
 }
 
 impl Tab {
@@ -1211,6 +1240,25 @@ enum TabHit {
     Plus,
     Strip,
     Btn(Cmd, RECT),
+    /// a tab group's label
+    Group(u32),
+}
+
+/// What is held with the mouse on a tab strip.
+#[derive(Clone, Copy, PartialEq)]
+enum Grab {
+    Tab(usize),
+    Group(u32),
+}
+
+/// Where a held tab or group would land if dropped on pane `q`: at place `at`, in group `join`,
+/// marked at `x` on that pane's strip.
+#[derive(Clone, Copy, PartialEq)]
+struct TabDrop {
+    q: usize,
+    at: usize,
+    join: Option<u32>,
+    x: i32,
 }
 
 struct Pane {
@@ -1218,10 +1266,56 @@ struct Pane {
     addr: HWND,
     tabs: Vec<Tab>,
     cur: usize,
-    /// Tab and "+" rectangles from the last paint, for mouse hit tests.
-    tab_rects: Vec<RECT>,
+    groups: Vec<Group>,
+    /// Strip entries and the "+" rectangle from the last paint, for mouse hit tests.
+    strip: Vec<(Item, RECT)>,
     plus: RECT,
     hover: Option<TabHit>,
+}
+
+impl Pane {
+    /// each tab's group
+    fn of(&self) -> Vec<Option<u32>> {
+        self.tabs.iter().map(|t| t.group).collect()
+    }
+    fn span(&self, g: u32) -> Range<usize> {
+        groups::span(&self.of(), g)
+    }
+    fn group(&mut self, g: u32) -> Option<&mut Group> {
+        self.groups.iter_mut().find(|x| x.id == g)
+    }
+    fn folded(&self, g: u32) -> bool {
+        self.groups.iter().any(|x| x.id == g && x.folded)
+    }
+    fn rect(&self, it: Item) -> Option<RECT> {
+        self.strip.iter().find(|s| s.0 == it).map(|s| s.1)
+    }
+    /// Forgets the groups left without tabs.
+    fn tidy(&mut self) {
+        let of = self.of();
+        self.groups.retain(|g| of.contains(&Some(g.id)));
+    }
+    /// Moves the tabs in `from` so they start at place `to` once moved; the open tab stays open.
+    /// Returns `to`.
+    fn shift(&mut self, from: Range<usize>, to: usize) -> usize {
+        let id = self.tabs[self.cur].id;
+        let n = from.len();
+        if to < from.start {
+            self.tabs[to..from.end].rotate_right(n);
+        } else {
+            self.tabs[from.start..to + n].rotate_left(n);
+        }
+        self.cur = self.tabs.iter().position(|t| t.id == id).unwrap_or(0);
+        to
+    }
+    /// A group's name for menus, or its first tab's name and how many tabs it has.
+    fn group_label(&self, g: &Group) -> String {
+        if !g.name.is_empty() {
+            return g.name.clone();
+        }
+        let sp = self.span(g.id);
+        format!("{} ({})", self.tabs[sp.start].label(), sp.len())
+    }
 }
 
 struct Search {
@@ -1271,10 +1365,12 @@ struct App {
     hover: Option<Cmd>,
     pressed: Option<Cmd>,
     rename: Option<(usize, usize, HWND)>,
-    /// a tab held down with the mouse: (pane, its place, x where it was pressed, being dragged yet)
-    tab_drag: Option<(usize, usize, i32, bool)>,
-    /// where that tab would land if dropped on another pane: (pane, place)
-    tab_drop: Option<(usize, usize)>,
+    /// a tab or group held down with the mouse: (pane, what, x where it was pressed, being dragged yet)
+    tab_drag: Option<(usize, Grab, i32, bool)>,
+    /// where it would land if dropped on another pane
+    tab_drop: Option<TabDrop>,
+    /// (pane, group, folding, start) while a group folds or opens
+    fold_anim: Option<(usize, u32, bool, std::time::Instant)>,
     /// (pane, folder being opened, file to select, attempts so far)
     pending_select: Option<(usize, String, String, u32)>,
     /// closed tabs, newest last: (pane, place, folder, name)
@@ -1493,7 +1589,7 @@ fn create_tab(host: HWND, path: &str, notify: HWND) -> Result<Tab> {
         if browse(&eb, path).is_err() {
             let _ = browse(&eb, "C:\\");
         }
-        Ok(Tab { view, eb, cookie, id, name: None })
+        Ok(Tab { view, eb, cookie, id, name: None, group: None })
     }
 }
 
@@ -1506,18 +1602,20 @@ fn destroy_tab(t: Tab) {
     NAVS.with_borrow_mut(|m| m.remove(&t.id));
 }
 
-fn create_pane(main: HWND, tip: HWND, paths: &[TabS], cur: usize) -> Result<Pane> {
+fn create_pane(main: HWND, tip: HWND, paths: &[TabS], cur: usize, groups: &[Group]) -> Result<Pane> {
     let host = host_window(w!("ExplitePane"), main)?;
-    add_tips(tip, host, &[PANE_LEFT, PANE_RIGHT].concat());
+    maildrop::register(host);
+    add_tips(tip, host, &PANE_BTNS);
     let addr = child(w!("EDIT"), "", WINDOW_STYLE(ES_AUTOHSCROLL as u32), host, 0);
     let mut tabs = Vec::new();
     for t in paths {
         let mut tab = create_tab(host, &t.path, main)?;
         tab.name = t.name.clone();
+        tab.group = t.group;
         tabs.push(tab);
     }
     let cur = cur.min(tabs.len().saturating_sub(1));
-    Ok(Pane { host, addr, tabs, cur, tab_rects: vec![], plus: RECT::default(), hover: None })
+    Ok(Pane { host, addr, tabs, cur, groups: groups.to_vec(), strip: vec![], plus: RECT::default(), hover: None })
 }
 
 fn create_search(main: HWND) -> Search {
@@ -1767,7 +1865,8 @@ fn relayout() {
     let Some(p) = app(|a| {
         let mut rc = RECT::default();
         unsafe { GetClientRect(a.main, &mut rc).ok()? };
-        let (m, g, top) = (s(4), gap(), title_h());
+        // neo-brutalism leaves room for the panes' hard shadows
+        let (m, g, top) = (if theme().brutal() { s(10) } else { s(4) }, gap(), title_h());
         let mut left = m;
         let mut right = rc.right - m;
         let bottom = rc.bottom - m;
@@ -1881,6 +1980,11 @@ fn relayout() {
         };
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         place(*host, r.left, r.top, w, h);
+        unsafe {
+            // GDI regions have hard edges; paint_main draws the corners smooth over the cut
+            let rgn = round_ui().then(|| CreateRoundRectRgn(0, 0, w + 1, h + 1, 2 * pane_radius(), 2 * pane_radius()));
+            SetWindowRgn(*host, rgn, true);
+        }
         show(*host, true);
         let (btns, bx) = addr_row(w);
         for (c, r) in btns {
@@ -1938,7 +2042,34 @@ fn paint_main(dc: HDC, rc: RECT) {
     fill(dc, RECT { bottom: title_h(), ..rc }, t.title);
     for (i, r) in rects.iter().enumerate() {
         let o = RECT { left: r.left - 1, top: r.top - 1, right: r.right + 1, bottom: r.bottom + 1 };
-        frame(dc, o, if i == active { t.accent } else { t.border() }, 1);
+        let edge = if i == active { t.accent } else { t.border() };
+        if round_ui() {
+            // the pane window is cut to a round rect (relayout); its corners are drawn here, smooth,
+            // in the colours the pane shows there: the tab strip on top, the file view below
+            let rad = pane_radius();
+            soft_round(dc, o, rad + 1, edge);
+            soft_round(dc, RECT { bottom: r.top + 2 * rad, ..*r }, rad, t.tab);
+            soft_round(dc, RECT { top: r.bottom - 2 * rad, ..*r }, rad, t.bg);
+            fill(dc, RECT { top: r.top + 2 * rad, bottom: r.bottom - 2 * rad, ..*r }, t.side);
+        } else if t.brutal() {
+            // a hard shadow with no blur; the active pane stands higher and casts the longer one
+            let (b, sh) = (s(2), if i == active { s(7) } else { s(3) });
+            let o = RECT { left: r.left - b, top: r.top - b, right: r.right + b, bottom: r.bottom + b };
+            fill(dc, RECT { left: o.left + sh, top: o.top + sh, right: o.right + sh, bottom: o.bottom + sh }, 0x000000);
+            frame(dc, o, 0x000000, b);
+        } else {
+            frame(dc, o, edge, 1);
+        }
+    }
+    if t.brutal() {
+        // the tree and search panels are boxes too
+        let side = app(|a| [(a.show_tree, a.tree_rc), (a.show_search, a.search_rc)]).unwrap_or_default();
+        for r in side.iter().filter(|x| x.0).map(|x| x.1) {
+            let (b, sh) = (s(2), s(3));
+            let o = RECT { left: r.left - b, top: r.top - b, right: r.right + b, bottom: r.bottom + b };
+            fill(dc, RECT { left: o.left + sh, top: o.top + sh, right: o.right + sh, bottom: o.bottom + sh }, 0x000000);
+            frame(dc, o, 0x000000, b);
+        }
     }
     let zoomed = unsafe { IsZoomed(main) }.as_bool();
     let (icon, small) = (ICON.get(), ICON_SM.get());
@@ -2001,38 +2132,144 @@ fn paint_main(dc: HDC, rc: RECT) {
 /// Tab strip and address box of one pane; also stores the tab rectangles for hit tests.
 fn paint_pane(dc: HDC, rc: RECT, host: HWND) {
     let t = theme();
-    let Some(Some((p, labels, cur, active, focus_addr))) = app(|a| {
+    let Some(Some((p, labels, cur, active, focus_addr, of, grs))) = app(|a| {
         let p = a.panes.iter().position(|p| p.host == host)?;
         let pane = &a.panes[p];
         let labels: Vec<String> = pane.tabs.iter().map(Tab::label).collect();
-        Some((p, labels, pane.cur, a.active == p, pane.addr))
+        Some((p, labels, pane.cur, a.active == p, pane.addr, pane.of(), pane.groups.clone()))
     }) else {
         return;
     };
-    let (hover, drop) = app(|a| (a.panes[p].hover, a.tab_drop.filter(|d| d.0 == p).map(|d| d.1))).unwrap_or_default();
+    let (hover, drop, moving) = app(|a| (a.panes[p].hover, a.tab_drop.filter(|d| d.q == p).map(|d| d.x), a.fold_anim.filter(|f| f.0 == p))).unwrap_or_default();
+    // the folding or opening group's tabs are drawn at `open` (0..1) of their width
+    let (moving, open) = match moving {
+        Some((_, g, on, t0)) => {
+            let e = anim::ease(t0.elapsed().as_secs_f32() * 1000.0);
+            (Some(g), if on { 1.0 - e } else { e })
+        }
+        None => (None, 1.0),
+    };
     let (th, ah) = (tab_h(), addr_h());
     fill(dc, RECT { bottom: th, ..rc }, t.tab);
-    fill(dc, RECT { left: 0, top: th - 1, right: rc.right, bottom: th }, t.border());
+    let rule = if t.brutal() { s(2) } else { 1 };
+    fill(dc, RECT { left: 0, top: th - rule, right: rc.right, bottom: th }, t.border());
 
     let pad = s(14);
-    let want: Vec<i32> = labels.iter().map(|l| (text_width(dc, l) + 2 * pad).clamp(s(72), s(220))).collect();
+    let rounded = round_ui();
+    // a switch-like label and count: round, or a square with soft corners (hard ones in neo-brutalism)
+    let corner = |h: i32| if rounded { h / 2 } else if t.brutal() { 0 } else { s(4).min(h / 4) };
+    let (bt, mid, rad) = (tab_top(), (tab_top() + th) / 2, s(8));
+    let grp = |g: u32| grs.iter().find(|x| x.id == g);
+    let items = groups::items(&of, |g| grp(g).is_some_and(|x| x.folded) && moving != Some(g));
+    let shrinks = |i: usize| moving.is_some() && of[i] == moving;
+    // a folded group's label also counts its tabs, in a circle: (name, count, count width, name width)
+    let chip = |g: u32| {
+        let x = grp(g)?;
+        let n = if x.folded { groups::span(&of, g).len().to_string() } else { String::new() };
+        let nw = if n.is_empty() { 0 } else { (text_width(dc, &n) + s(8)).max(s(16)) };
+        let w = if x.name.is_empty() { 0 } else { text_width(dc, &x.name) };
+        Some((x.name.clone(), n, nw, w))
+    };
+    let want: Vec<i32> = items
+        .iter()
+        .map(|it| match *it {
+            Item::Tab(i) => {
+                let w = (text_width(dc, &labels[i]) + 2 * pad).clamp(s(72), s(220));
+                if shrinks(i) { (w as f32 * open) as i32 } else { w }
+            }
+            Item::Chip(g) => match chip(g) {
+                Some((_, _, 0, 0)) | None => s(28),
+                Some((_, _, nw, 0)) => nw + s(18),
+                Some((_, _, nw, w)) => (w + s(28)).min(s(180)) + nw,
+            },
+        })
+        .collect();
     let plus_w = s(30);
     let spans = layout::tabs(&want, rc.right - plus_w - s(6));
-    let rects: Vec<RECT> = spans.iter().map(|(x, w)| RECT { left: *x, top: 0, right: x + w, bottom: th }).collect();
-    for (i, r) in rects.iter().enumerate() {
-        let is_cur = i == cur;
-        if is_cur {
-            fill(dc, *r, t.bg);
-            fill(dc, RECT { bottom: r.top + s(2), ..*r }, if active { t.accent } else { t.border() });
-        } else {
-            if hover == Some(TabHit::Tab(i)) {
-                fill(dc, RECT { bottom: th - 1, ..*r }, theme::mix(t.tab, t.fg, 0.08));
+    let strip: Vec<(Item, RECT)> =
+        items.iter().zip(&spans).map(|(it, (x, w))| (*it, RECT { left: *x, top: 0, right: x + w, bottom: th })).collect();
+    // the current tab last, so its feet lie over its neighbours
+    let is_cur_item = |s: &&(Item, RECT)| s.0 == Item::Tab(cur);
+    for &(it, ref r) in strip.iter().filter(|s| !is_cur_item(s)).chain(strip.iter().filter(is_cur_item)) {
+        let i = match it {
+            Item::Tab(i) => i,
+            Item::Chip(g) => {
+                let Some(x) = grp(g) else { continue };
+                if hover == Some(TabHit::Group(g)) {
+                    soft_round(dc, RECT { left: r.left + s(2), top: mid - s(12), right: r.right - s(2), bottom: mid + s(12) }, s(4), theme::mix(t.tab, t.fg, 0.08));
+                }
+                let c = x.color;
+                let Some((name, n, nw, _)) = chip(g) else { continue };
+                let (w, h) = if name.is_empty() && n.is_empty() { (s(12), s(12)) } else { (r.right - r.left - s(12), s(22)) };
+                let (cx, cy) = ((r.left + r.right) / 2, mid);
+                let pill = RECT { left: cx - w / 2, top: cy - h / 2, right: cx - w / 2 + w, bottom: cy - h / 2 + h };
+                soft_round(dc, pill, corner(h), c);
+                if t.brutal() {
+                    frame(dc, pill, 0x000000, s(2));
+                }
+                // dark letters on the light colours
+                let (r8, g8, b8) = (c >> 16, (c >> 8) & 0xFF, c & 0xFF);
+                let ink = if r8 * 299 + g8 * 587 + b8 * 114 > 150_000 { 0x202124 } else { 0xFFFFFF };
+                let mut room = RECT { left: pill.left + s(8), right: pill.right - s(8), ..pill };
+                if !n.is_empty() {
+                    let bh = s(16);
+                    // set in from the edge, like the knob of a switch
+                    let right = if name.is_empty() { cx + nw / 2 } else { pill.right - s(3) };
+                    let badge = RECT { left: right - nw, top: cy - bh / 2, right, bottom: cy - bh / 2 + bh };
+                    soft_round(dc, badge, corner(bh), ink);
+                    text(dc, badge, &n, c, FONT.get(), DT_CENTER);
+                    room.right = badge.left - s(4);
+                }
+                let align = if n.is_empty() { DT_CENTER } else { DT_LEFT };
+                text(dc, room, &name, ink, FONT.get(), align | DT_END_ELLIPSIS);
+                continue;
             }
-            if i + 1 != cur {
-                fill(dc, RECT { left: r.right - 1, top: r.top + s(8), right: r.right, bottom: r.bottom - s(8) }, t.border());
+        };
+        // a shrinking tab is drawn at its full width and cut off at its shrunk edge
+        let clip = *r;
+        let full = if shrinks(i) && open > 0.01 { RECT { right: r.left + ((r.right - r.left) as f32 / open) as i32, ..*r } } else { *r };
+        let r = &full;
+        let is_cur = i == cur;
+        if is_cur && rounded {
+            // no accent line (the pane's outline shows which pane is active): the tab is cut from the address
+            // row's colour, with a hairline round it and feet that flow into the row below
+            let body = RECT { top: bt, bottom: th + rad, ..clip };
+            soft_round(dc, RECT { left: body.left - 1, top: body.top - 1, right: body.right + 1, ..body }, rad + 1, t.border());
+            soft_round(dc, body, rad, t.bg);
+            for (x0, cx) in [(clip.left - rad, clip.left - rad), (clip.right, clip.right + rad)] {
+                let sq = RECT { left: x0, top: th - rad, right: x0 + rad, bottom: th };
+                foot(dc, sq, cx, th - rad, rad - 1, t.border());
+                foot(dc, sq, cx, th - rad, rad, t.bg);
             }
         }
-        let mut tr = RECT { left: r.left + pad, right: r.right - pad / 2, ..*r };
+        unsafe {
+            SaveDC(dc);
+            let _ = IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+        }
+        if is_cur && t.brutal() {
+            // a box ruled on three sides, open to the address row below
+            let b = s(2);
+            fill(dc, *r, t.bg);
+            for e in [RECT { bottom: r.top + b, ..*r }, RECT { right: r.left + b, ..*r }, RECT { left: r.right - b, ..*r }] {
+                fill(dc, e, 0x000000);
+            }
+        } else if is_cur && !rounded {
+            fill(dc, *r, t.bg);
+            fill(dc, RECT { bottom: r.top + s(2), ..*r }, if active { t.accent } else { t.border() });
+        } else if !is_cur {
+            if hover == Some(TabHit::Tab(i)) {
+                let c = theme::mix(t.tab, t.fg, 0.08);
+                if rounded {
+                    soft_round(dc, RECT { left: r.left + s(3), top: mid - s(12), right: r.right - s(3), bottom: mid + s(12) }, s(8), c);
+                } else {
+                    fill(dc, RECT { bottom: th - 1, ..*r }, c);
+                }
+            }
+            if i + 1 != cur {
+                fill(dc, RECT { left: r.right - 1, top: r.top + bt + s(8), right: r.right, bottom: r.bottom - s(8) }, t.border());
+            }
+        }
+        let mut tr = RECT { left: r.left + pad, right: r.right - pad / 2, top: bt, ..*r };
         if matches!(hover, Some(TabHit::Tab(h) | TabHit::Close(h)) if h == i) && labels.len() > 1 {
             let x = tab_close_rect(r);
             if hover == Some(TabHit::Close(i)) {
@@ -2042,14 +2279,33 @@ fn paint_pane(dc: HDC, rc: RECT, host: HWND) {
             tr.right = x.left;
         }
         text(dc, tr, &labels[i], if is_cur { t.fg } else { t.dim() }, FONT.get(), DT_LEFT | DT_END_ELLIPSIS);
+        unsafe {
+            let _ = RestoreDC(dc, -1);
+        }
     }
-    // where a tab dragged in from another pane would land
-    if let Some(at) = drop {
-        let x = rects.get(at).map_or_else(|| rects.last().map_or(0, |r| r.right), |r| r.left);
+    // an open group is underlined in its colour from its label to its last tab
+    for x in grs.iter().filter(|x| !x.folded || moving == Some(x.id)) {
+        let sp = groups::span(&of, x.id);
+        let at = |it| strip.iter().find(|s| s.0 == it).map(|s| s.1);
+        if let (Some(a), Some(b)) = (at(Item::Chip(x.id)), sp.end.checked_sub(1).and_then(|e| at(Item::Tab(e)))) {
+            let line = RECT { left: a.left + s(6), top: th - s(2), right: b.right - s(2), bottom: th };
+            // a round current tab stands on the address row, so the line breaks round it and its feet
+            let gap = strip.iter().find(|s| rounded && s.0 == Item::Tab(cur)).map(|s| (s.1.left - rad, s.1.right + rad));
+            let parts = match gap {
+                Some((l, r)) => [RECT { right: l.min(line.right), ..line }, RECT { left: r.max(line.left), ..line }],
+                None => [line, RECT::default()],
+            };
+            for p in parts.into_iter().filter(|p| p.left < p.right) {
+                fill(dc, p, x.color);
+            }
+        }
+    }
+    // where a tab or group dragged in from another pane would land
+    if let Some(x) = drop {
         fill(dc, RECT { left: (x - s(1)).max(0), top: s(4), right: x + s(2), bottom: th - s(4) }, t.accent);
     }
-    let x = rects.last().map_or(0, |r| r.right) + s(3);
-    let plus = RECT { left: x, top: (th - s(26)) / 2, right: x + s(26), bottom: (th + s(26)) / 2 };
+    let x = strip.last().map_or(0, |s| s.1.right) + s(3);
+    let plus = RECT { left: x, top: mid - s(13), right: x + s(26), bottom: mid + s(13) };
     if hover == Some(TabHit::Plus) {
         round(dc, plus, theme::mix(t.tab, t.fg, 0.12));
     }
@@ -2065,10 +2321,10 @@ fn paint_pane(dc: HDC, rc: RECT, host: HWND) {
     }
     fill(dc, bx, t.input);
     let focused = unsafe { GetFocus() } == focus_addr;
-    frame(dc, bx, if focused { t.accent } else { t.border() }, 1);
+    frame(dc, bx, if focused { t.accent } else { t.border() }, if t.brutal() { s(2) } else { 1 });
 
     app(|a| {
-        a.panes[p].tab_rects = rects;
+        a.panes[p].strip = strip;
         a.panes[p].plus = plus;
     });
 }
@@ -2141,7 +2397,8 @@ fn pill(dc: HDC, r: RECT, bg: u32, border: u32) {
         SelectObject(dc, GetStockObject(DC_PEN));
         SetDCBrushColor(dc, cr(bg));
         SetDCPenColor(dc, cr(border));
-        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, s(10), s(10));
+        let k = if theme().brutal() { 0 } else { s(10) };
+        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, k, k);
     }
 }
 
@@ -2239,6 +2496,9 @@ fn switch_tab(p: usize, t: usize) {
             return None;
         }
         pane.cur = t;
+        if let Some(x) = pane.tabs[t].group.and_then(|g| pane.group(g)) {
+            x.folded = false;
+        }
         a.active = p;
         Some(pane.tabs[t].eb.clone())
     })
@@ -2257,21 +2517,26 @@ fn new_tab(p: usize, path: Option<String>) {
     }) else {
         return;
     };
-    insert_tab(p, at, &path, None);
+    insert_tab(p, at, &path, None, None);
 }
 
 /// Opens a copy of tab `t` (folder and name) right after it.
 fn duplicate_tab(p: usize, t: usize) {
     if let Some((path, name)) = app(|a| (a.panes[p].tabs[t].path(), a.panes[p].tabs[t].name.clone())) {
-        insert_tab(p, t + 1, &path, name);
+        insert_tab(p, t + 1, &path, name, None);
     }
 }
 
-fn insert_tab(p: usize, at: usize, path: &str, name: Option<String>) {
+/// Opens a tab at place `at`, in `group`, or else in the group on both sides of that place.
+fn insert_tab(p: usize, at: usize, path: &str, name: Option<String>, group: Option<u32>) {
     let Some((host, main)) = app(|a| (a.panes[p].host, a.main)) else { return };
     let Ok(mut tab) = create_tab(host, path, main) else { return };
     tab.name = name;
-    app(|a| a.panes[p].tabs.insert(at, tab));
+    app(|a| {
+        let pane = &mut a.panes[p];
+        tab.group = group.or_else(|| groups::inside(&pane.of(), at));
+        pane.tabs.insert(at, tab);
+    });
     switch_tab(p, at);
 }
 
@@ -2287,6 +2552,7 @@ fn close_tab(p: usize, t: usize) {
             a.closed.remove(0);
         }
         let pane = &mut a.panes[p];
+        pane.tidy();
         if pane.cur >= t && pane.cur > 0 {
             pane.cur -= 1;
         }
@@ -2310,7 +2576,7 @@ fn reopen_tab(p: usize) {
         return;
     };
     match last {
-        Some((q, at, path, name)) => insert_tab(q, at, &path, name),
+        Some((q, at, path, name)) => insert_tab(q, at, &path, name, None),
         None => new_tab(p, None),
     }
 }
@@ -2342,35 +2608,27 @@ fn move_pane(dx: i32, dy: i32) {
     }
 }
 
-/// Moves a held tab past a neighbour once the mouse is over that neighbour's middle.
+/// Moves a held tab or group one step at a time toward the mouse, repainting between steps.
 fn drag_tab(host: HWND, x: i32) {
     loop {
         let moved = app(|a| {
-            let (p, i, x0, dragging) = a.tab_drag?;
+            let (p, grab, x0, dragging) = a.tab_drag?;
             if !dragging && (x - x0).abs() < s(6) {
                 return None;
             }
-            let rects = &a.panes[p].tab_rects;
-            let mid = |k: usize| rects.get(k).map(|r| (r.left + r.right) / 2);
-            let j = if mid(i + 1).is_some_and(|m| x > m) {
-                i + 1
-            } else if i > 0 && mid(i - 1).is_some_and(|m| x < m) {
-                i - 1
-            } else {
-                a.tab_drag = Some((p, i, x0, true));
-                return None;
-            };
             let pane = &mut a.panes[p];
-            pane.tabs.swap(i, j);
-            pane.cur = j;
-            a.tab_drag = Some((p, j, x0, true));
-            Some(())
+            let next = match grab {
+                Grab::Tab(i) => tab_step(pane, i, x).map(Grab::Tab),
+                Grab::Group(g) => group_step(pane, g, x).then_some(grab),
+            };
+            a.tab_drag = Some((p, next.unwrap_or(grab), x0, true));
+            next
         })
         .flatten();
         if moved.is_none() {
             return;
         }
-        // repaint now so the tab rectangles are where the tabs are before looking again
+        // repaint now so the strip is where the tabs are before looking again
         invalidate(host);
         unsafe {
             let _ = UpdateWindow(host);
@@ -2378,23 +2636,130 @@ fn drag_tab(host: HWND, x: i32) {
     }
 }
 
-/// While a held tab is over another pane, marks where it would land there: before the tab
-/// whose middle is right of the mouse, or last when over the folder view. False over its own pane.
+/// One step of held tab `i` toward the mouse at `x`: past a neighbour once the mouse is over its
+/// middle, into a group at its edge, or out of its group once the mouse leaves the tab past that edge.
+/// Returns the tab's place after the step.
+fn tab_step(pane: &mut Pane, i: usize, x: i32) -> Option<usize> {
+    let of = pane.of();
+    let k = pane.strip.iter().position(|s| s.0 == Item::Tab(i))?;
+    let r = pane.strip[k].1;
+    let mid = |r: RECT| (r.left + r.right) / 2;
+    let g = of[i];
+    if g.is_some() && of.get(i + 1) != Some(&g) {
+        // the last tab of its group
+        if x > r.right {
+            pane.tabs[i].group = None;
+            pane.tidy();
+            return Some(i);
+        }
+    } else if let Some(&(next, _)) = pane.strip.get(k + 1).filter(|n| x > mid(n.1)) {
+        return Some(match next {
+            Item::Chip(h) if pane.folded(h) => {
+                let e = pane.span(h).end;
+                pane.shift(i..i + 1, e - 1)
+            }
+            Item::Chip(h) => {
+                pane.tabs[i].group = Some(h);
+                i
+            }
+            Item::Tab(j) => pane.shift(i..i + 1, j),
+        });
+    }
+    let (prev, pr) = *pane.strip.get(k.checked_sub(1)?)?;
+    match prev {
+        Item::Chip(h) if Some(h) == g => (x < mid(pr)).then(|| {
+            pane.tabs[i].group = None;
+            pane.tidy();
+            i
+        }),
+        // a folded group goes by whole
+        Item::Chip(h) => (x < mid(pr)).then(|| {
+            let s = pane.span(h).start;
+            pane.shift(i..i + 1, s)
+        }),
+        Item::Tab(j) if of[j] != g => (x < r.left).then(|| {
+            pane.tabs[i].group = of[j];
+            i
+        }),
+        Item::Tab(j) => (x < mid(pr)).then(|| pane.shift(i..i + 1, j)),
+    }
+}
+
+/// One step of held group `g` toward the mouse at `x`, past a whole neighbour (a lone tab or a
+/// group) once the mouse is over its middle. True if it moved.
+fn group_step(pane: &mut Pane, g: u32, x: i32) -> bool {
+    let sp = pane.span(g);
+    let mid = |r: RECT| (r.left + r.right) / 2;
+    if let Some((u, r)) = sp.start.checked_sub(1).and_then(|j| unit(pane, j)) {
+        if x < mid(r) {
+            pane.shift(sp, u.start);
+            return true;
+        }
+    }
+    if let Some((u, r)) = unit(pane, sp.end) {
+        if x > mid(r) {
+            let n = sp.len();
+            pane.shift(sp, u.end - n);
+            return true;
+        }
+    }
+    false
+}
+
+/// Tab `j` taken with the rest of its group, if it has one: those tabs, and where they show on the strip.
+fn unit(pane: &Pane, j: usize) -> Option<(Range<usize>, RECT)> {
+    let Some(g) = pane.tabs.get(j)?.group else { return Some((j..j + 1, pane.rect(Item::Tab(j))?)) };
+    let sp = pane.span(g);
+    let first = pane.rect(Item::Chip(g))?;
+    let last = if pane.folded(g) { first } else { pane.rect(Item::Tab(sp.end - 1))? };
+    Some((sp, RECT { right: last.right, ..first }))
+}
+
+/// While a held tab or group is over another pane, marks where it would land there: after the
+/// strip entries whose middle is left of the mouse, or last when over the folder view. A tab
+/// dropped inside a group joins it; a group never lands inside another. False over its own pane.
 fn drop_target(x: i32, y: i32) -> bool {
     let Some((old, new, hosts)) = app(|a| {
-        let (p, ..) = a.tab_drag?;
+        let (p, grab, ..) = a.tab_drag?;
         let o = a.rects.get(p)?;
         let (mx, my) = (o.left + x, o.top + y);
         let q = a.rects.iter().position(|r| contains(r, mx, my)).filter(|&q| q != p);
-        // a pane never goes empty, so its only tab stays put
-        let new = q.filter(|_| a.panes[p].tabs.len() > 1).map(|q| {
+        // a pane never goes empty
+        let src = &a.panes[p];
+        let movable = match grab {
+            Grab::Tab(_) => src.tabs.len() > 1,
+            Grab::Group(g) => src.span(g).len() < src.tabs.len(),
+        };
+        let new = q.filter(|_| movable).map(|q| {
             let (r, pane) = (a.rects[q], &a.panes[q]);
-            let at = if my - r.top < tab_h() {
-                pane.tab_rects.iter().filter(|t| (t.left + t.right) / 2 < mx - r.left).count()
-            } else {
-                pane.tabs.len()
-            };
-            (q, at)
+            let (mut at, mut join) = (pane.tabs.len(), None);
+            if my - r.top < tab_h() {
+                at = 0;
+                for &(it, ir) in &pane.strip {
+                    if (ir.left + ir.right) / 2 >= mx - r.left {
+                        break;
+                    }
+                    match it {
+                        Item::Chip(h) if pane.folded(h) => {
+                            at += pane.span(h).len();
+                            join = None;
+                        }
+                        Item::Chip(h) => join = Some(h),
+                        Item::Tab(_) => {
+                            at += 1;
+                            join = None;
+                        }
+                    }
+                }
+            }
+            join = join.or_else(|| groups::inside(&pane.of(), at));
+            if let (Grab::Group(_), Some(h)) = (grab, join.take()) {
+                let sp = pane.span(h);
+                if at != sp.start {
+                    at = sp.end;
+                }
+            }
+            TabDrop { q, at, join, x: slot_x(pane, at, join) }
         });
         let old = std::mem::replace(&mut a.tab_drop, new);
         Some((old, new, a.panes.iter().map(|p| p.host).collect::<Vec<_>>()))
@@ -2403,21 +2768,34 @@ fn drop_target(x: i32, y: i32) -> bool {
         return false;
     };
     if old != new {
-        for (q, _) in old.into_iter().chain(new) {
-            invalidate(hosts[q]);
+        for d in old.into_iter().chain(new) {
+            invalidate(hosts[d.q]);
         }
     }
     new.is_some()
 }
 
-/// Moves tab `t` of pane `p` to place `at` in pane `q`, folder view and history included.
-fn move_tab_to(p: usize, t: usize, q: usize, at: usize) {
+/// Where on a pane's strip place `at` is: before that tab, or before its group's label when it
+/// starts a group it does not `join`; after the last entry at the end.
+fn slot_x(pane: &Pane, at: usize, join: Option<u32>) -> i32 {
+    let of = pane.of();
+    let it = match of.get(at) {
+        Some(&Some(g)) if join.is_none() && groups::inside(&of, at).is_none() => Item::Chip(g),
+        _ => Item::Tab(at),
+    };
+    pane.rect(it).map_or_else(|| pane.strip.last().map_or(0, |s| s.1.right), |r| r.left)
+}
+
+/// Moves tab `t` of pane `p` to place `at` in pane `q`, in group `join` there, folder view and history included.
+fn move_tab_to(p: usize, t: usize, q: usize, at: usize, join: Option<u32>) {
     let r = app(|a| {
         if p == q || q >= a.layout.n || a.panes[p].tabs.len() < 2 || t >= a.panes[p].tabs.len() {
             return None;
         }
-        let tab = a.panes[p].tabs.remove(t);
+        let mut tab = a.panes[p].tabs.remove(t);
+        tab.group = join;
         let src = &mut a.panes[p];
+        src.tidy();
         if src.cur >= t && src.cur > 0 {
             src.cur -= 1;
         }
@@ -2435,11 +2813,51 @@ fn move_tab_to(p: usize, t: usize, q: usize, at: usize) {
     }
 }
 
+/// Moves group `g` of pane `p`, with all its tabs, to place `at` in pane `q`.
+fn move_group_to(p: usize, g: u32, q: usize, at: usize) {
+    let r = app(|a| {
+        let sp = a.panes[p].span(g);
+        if p == q || q >= a.layout.n || sp.is_empty() || sp.len() >= a.panes[p].tabs.len() {
+            return None;
+        }
+        let src = &mut a.panes[p];
+        let group = src.groups.remove(src.groups.iter().position(|x| x.id == g)?);
+        let id = src.tabs[src.cur].id;
+        let tabs: Vec<Tab> = src.tabs.drain(sp.clone()).collect();
+        src.cur = src.tabs.iter().position(|t| t.id == id).unwrap_or(sp.start.min(src.tabs.len() - 1));
+        let views: Vec<HWND> = tabs.iter().map(|t| t.view).collect();
+        let dst = &mut a.panes[q];
+        let at = at.min(dst.tabs.len());
+        let id = dst.tabs[dst.cur].id;
+        dst.tabs.splice(at..at, tabs);
+        dst.cur = dst.tabs.iter().position(|t| t.id == id).unwrap_or(0);
+        let open = (!group.folded).then_some(at);
+        dst.groups.push(group);
+        Some((views, dst.host, open))
+    })
+    .flatten();
+    let Some((views, host, open)) = r else { return };
+    for v in views {
+        unsafe {
+            let _ = SetParent(v, Some(host));
+        }
+    }
+    match open {
+        Some(t) => switch_tab(q, t),
+        None => {
+            set_active(q);
+            relayout();
+            refresh_labels();
+        }
+    }
+}
+
 /// The close button at the right end of tab rectangle `r`.
 fn tab_close_rect(r: &RECT) -> RECT {
     let w = s(14);
     let right = r.right - s(7);
-    RECT { left: right - w, top: (r.top + r.bottom - w) / 2, right, bottom: (r.top + r.bottom + w) / 2 }
+    let (top, bottom) = (r.top + tab_top(), r.bottom);
+    RECT { left: right - w, top: (top + bottom - w) / 2, right, bottom: (top + bottom + w) / 2 }
 }
 
 fn tab_hit(p: usize, x: i32, y: i32) -> Option<TabHit> {
@@ -2455,11 +2873,11 @@ fn tab_hit(p: usize, x: i32, y: i32) -> Option<TabHit> {
         if contains(&pane.plus, x, y) {
             return Some(TabHit::Plus);
         }
-        let i = pane.tab_rects.iter().position(|r| contains(r, x, y));
         // the last tab cannot close, so it shows no ×
-        Some(match i {
-            Some(i) if pane.tabs.len() > 1 && contains(&tab_close_rect(&pane.tab_rects[i]), x, y) => TabHit::Close(i),
-            Some(i) => TabHit::Tab(i),
+        Some(match pane.strip.iter().find(|(_, r)| contains(r, x, y)) {
+            Some(&(Item::Chip(g), _)) => TabHit::Group(g),
+            Some(&(Item::Tab(i), r)) if pane.tabs.len() > 1 && contains(&tab_close_rect(&r), x, y) => TabHit::Close(i),
+            Some(&(Item::Tab(i), _)) => TabHit::Tab(i),
             None => TabHit::Strip,
         })
     })
@@ -2468,9 +2886,10 @@ fn tab_hit(p: usize, x: i32, y: i32) -> Option<TabHit> {
 
 fn start_rename(p: usize, t: usize) {
     commit_rename(true);
-    let Some((host, label, r)) =
-        app(|a| (a.panes[p].host, a.panes[p].tabs[t].label(), a.panes[p].tab_rects.get(t).copied().unwrap_or_default()))
-    else {
+    let Some(Some((host, label, r))) = app(|a| {
+        let pane = &a.panes[p];
+        Some((pane.host, pane.tabs.get(t)?.label(), pane.rect(Item::Tab(t)).unwrap_or_default()))
+    }) else {
         return;
     };
     let edit = child(w!("EDIT"), &label, WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), host, 0);
@@ -2532,7 +2951,15 @@ fn item(id: usize, text: &str) -> (usize, String, bool) {
 }
 
 fn tab_menu(p: usize, t: usize, pt: POINT) {
-    let items = [
+    let Some((own, others)) = app(|a| {
+        let pane = &a.panes[p];
+        let own = pane.tabs[t].group;
+        let others: Vec<(u32, String)> = pane.groups.iter().filter(|g| Some(g.id) != own).map(|g| (g.id, pane.group_label(g))).collect();
+        (own, others)
+    }) else {
+        return;
+    };
+    let mut items = vec![
         item(1, &with_keys(tr(T::TabNew), keys::Act::NewTab, "\t", "")),
         item(5, tr(T::TabDup)),
         item(2, tr(T::TabRename)),
@@ -2540,8 +2967,21 @@ fn tab_menu(p: usize, t: usize, pt: POINT) {
         item(0, ""),
         item(6, &with_keys(tr(T::TabReopen), keys::Act::ReopenTab, "\t", "")),
         item(4, &with_keys(tr(T::TabClose), keys::Act::CloseTab, "\t", "")),
+        item(0, ""),
+        item(7, tr(T::TabToNewGroup)),
     ];
+    items.extend(others.iter().enumerate().map(|(k, (_, l))| item(100 + k, &tr(T::TabToGroup).replace("{name}", l))));
+    if own.is_some() {
+        items.push(item(8, tr(T::TabUngroup)));
+    }
     match popup(&items, pt) {
+        7 => new_group(p, t),
+        8 => group_tab(p, t, None),
+        c if c >= 100 => {
+            if let Some((g, _)) = others.get(c - 100) {
+                group_tab(p, t, Some(*g));
+            }
+        }
         1 => new_tab(p, None),
         6 => reopen_tab(p),
         5 => duplicate_tab(p, t),
@@ -2552,6 +2992,354 @@ fn tab_menu(p: usize, t: usize, pt: POINT) {
         }
         4 => close_tab(p, t),
         _ => {}
+    }
+}
+
+/// Starts a group with tab `t` in it, in the next unused colour, and opens its name for editing.
+fn new_group(p: usize, t: usize) {
+    let Some((g, host)) = app(|a| {
+        let id = a.panes.iter().flat_map(|p| &p.groups).map(|g| g.id).max().map_or(1, |m| m + 1);
+        let pane = &mut a.panes[p];
+        let free = groups::COLORS.into_iter().find(|c| !pane.groups.iter().any(|g| g.color == *c));
+        let color = free.unwrap_or(groups::COLORS[id as usize % groups::COLORS.len()]);
+        pane.groups.push(Group { id, name: String::new(), color, folded: false });
+        (id, pane.host)
+    }) else {
+        return;
+    };
+    group_tab(p, t, Some(g));
+    // paint first, so the card opens under the new label
+    unsafe {
+        let _ = UpdateWindow(host);
+    }
+    open_card(p, g);
+}
+
+/// Takes tab `t` out of its group, to just after it, then puts it at the end of group `to` if given.
+fn group_tab(p: usize, t: usize, to: Option<u32>) {
+    app(|a| {
+        let pane = &mut a.panes[p];
+        let mut t = t;
+        if let Some(h) = pane.tabs[t].group {
+            let end = pane.span(h).end;
+            t = pane.shift(t..t + 1, end - 1);
+            pane.tabs[t].group = None;
+        }
+        if let Some(g) = to {
+            let sp = pane.span(g);
+            if !sp.is_empty() {
+                t = pane.shift(t..t + 1, if t < sp.start { sp.end - 1 } else { sp.end });
+            }
+            pane.tabs[t].group = Some(g);
+        }
+        pane.tidy();
+    });
+    refresh_labels();
+}
+
+/// Folds group `g` down to its label, or opens it. The open tab never hides: folding its group
+/// opens the next tab outside it, and a group holding every tab of the pane does not fold.
+fn fold(p: usize, g: u32, on: bool) {
+    let r = app(|a| {
+        let pane = &mut a.panes[p];
+        let sp = pane.span(g);
+        let to = if on && sp.contains(&pane.cur) {
+            Some(if sp.end < pane.tabs.len() { sp.end } else { sp.start.checked_sub(1)? })
+        } else {
+            None
+        };
+        pane.group(g)?.folded = on;
+        Some(to)
+    })
+    .flatten();
+    if r.is_some() && motion_allowed() {
+        if let Some(host) = app(|a| {
+            a.fold_anim = Some((p, g, on, std::time::Instant::now()));
+            a.panes[p].host
+        }) {
+            unsafe {
+                SetTimer(Some(host), TIMER_FOLD, 10, None);
+            }
+        }
+    }
+    match r {
+        Some(Some(t)) => switch_tab(p, t),
+        Some(None) => refresh_labels(),
+        None => {}
+    }
+}
+
+/// Dissolves group `g`; its tabs stay where they are.
+fn ungroup(p: usize, g: u32) {
+    app(|a| {
+        let pane = &mut a.panes[p];
+        for t in pane.tabs.iter_mut().filter(|t| t.group == Some(g)) {
+            t.group = None;
+        }
+        pane.tidy();
+    });
+    refresh_labels();
+}
+
+/// Closes every tab of group `g`; when they are all the pane has, a new tab takes their place.
+fn close_group(p: usize, g: u32) {
+    let Some((sp, len, path)) = app(|a| {
+        let pane = &a.panes[p];
+        (pane.span(g), pane.tabs.len(), pane.tabs[pane.cur].path())
+    }) else {
+        return;
+    };
+    if sp.len() == len {
+        insert_tab(p, len, &path, None, None);
+    }
+    for t in sp.rev() {
+        close_tab(p, t);
+    }
+}
+
+// group card: the group's name, a row of colour dots and its actions, under its label, as in Chrome
+
+const CARD_ACTS: [(usize, char); 4] = [(1, G_ADD), (2, '\u{E70E}'), (3, '\u{E8E6}'), (4, '\u{E711}')];
+
+/// (name box, colour dots, action rows by id, separator y, width, height)
+fn card_layout() -> (RECT, Vec<RECT>, Vec<(usize, RECT)>, i32, i32, i32) {
+    let (pad, row) = (s(12), s(32));
+    let n = groups::COLORS.len() as i32;
+    let cw = s(26);
+    let w = 2 * pad + n * cw;
+    let name = RECT { left: pad, top: pad, right: w - pad, bottom: pad + s(32) };
+    let dots = (0..n).map(|i| RECT { left: pad + i * cw, top: name.bottom + s(8), right: pad + (i + 1) * cw, bottom: name.bottom + s(34) }).collect::<Vec<_>>();
+    let sep = name.bottom + s(42);
+    let mut y = sep + s(4);
+    let rows = CARD_ACTS
+        .iter()
+        .map(|&(id, _)| {
+            // a gap with a line between the group's own actions and the ones that end it
+            if id == 3 {
+                y += s(9);
+            }
+            let r = RECT { left: 0, top: y, right: w, bottom: y + row };
+            y += row;
+            (id, r)
+        })
+        .collect();
+    (name, dots, rows, sep, w, y + s(4))
+}
+
+fn open_card(p: usize, g: u32) {
+    close_card();
+    commit_rename(true);
+    let Some(Some((main, host, chip, name))) = app(|a| {
+        let pane = &a.panes[p];
+        Some((a.main, pane.host, pane.rect(Item::Chip(g))?, pane.groups.iter().find(|x| x.id == g)?.name.clone()))
+    }) else {
+        return;
+    };
+    let (nr, _, _, _, w, h) = card_layout();
+    let at = screen_pt(host, chip.left, tab_h());
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let x = at.x.min(mi.rcWork.right - w).max(mi.rcWork.left);
+        let y = at.y.min(mi.rcWork.bottom - h).max(mi.rcWork.top);
+        let Ok(card) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("ExpliteGroupCard"), None, WS_POPUP, x, y, w, h, Some(main), None, Some(inst()), None) else {
+            return;
+        };
+        CARD.set(card);
+        CARD_OF.set((p, g));
+        CARD_HOVER.set(None);
+        let edit = child(w!("EDIT"), &name, WINDOW_STYLE(ES_AUTOHSCROLL as u32), card, 1);
+        let eh = s(18);
+        let _ = SetWindowPos(edit, None, nr.left + s(10), (nr.top + nr.bottom - eh) / 2, nr.right - nr.left - s(20), eh, SWP_NOZORDER);
+        send(edit, EM_SETCUEBANNER, 1, wide(tr(T::GroupName)).as_ptr() as isize);
+        let _ = ShowWindow(card, SW_SHOW);
+        let _ = SetFocus(Some(edit));
+        send(edit, EM_SETSEL, 0, -1);
+    }
+}
+
+fn close_card() {
+    let card = CARD.get();
+    if !card.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(card);
+        }
+    }
+}
+
+fn card_hit(x: i32, y: i32) -> Option<usize> {
+    let (_, dots, rows, ..) = card_layout();
+    dots.iter().position(|r| contains(r, x, y)).or_else(|| rows.iter().find(|(_, r)| contains(r, x, y)).map(|(id, _)| 100 + id))
+}
+
+/// A rounded rectangle with smooth corners, over what is already drawn; `rad` half the height makes a pill
+/// or a circle. GDI's RoundRect and Ellipse have no anti-aliasing, so each corner pixel mixes in the part it covers.
+fn soft_round(dc: HDC, r: RECT, rad: i32, rgb: u32) {
+    let (hw, hh) = ((r.right - r.left) as f32 / 2.0, (r.bottom - r.top) as f32 / 2.0);
+    let rad = (rad as f32).min(hw).min(hh);
+    let (cx, cy) = (r.left as f32 + hw, r.top as f32 + hh);
+    // the cross between the corners is solid; only the four corner squares need mixing
+    let k = rad.ceil() as i32;
+    for c in [RECT { left: r.left + k, right: r.right - k, ..r }, RECT { top: r.top + k, bottom: r.bottom - k, ..r }] {
+        if c.left < c.right && c.top < c.bottom {
+            fill(dc, c, rgb);
+        }
+    }
+    let xs = (r.left..(r.left + k).min(r.right)).chain((r.right - k).max(r.left + k)..r.right);
+    let ys: Vec<i32> = (r.top..(r.top + k).min(r.bottom)).chain((r.bottom - k).max(r.top + k)..r.bottom).collect();
+    for x in xs {
+        for &y in &ys {
+            let dx = ((x as f32 + 0.5 - cx).abs() - (hw - rad)).max(0.0);
+            let dy = ((y as f32 + 0.5 - cy).abs() - (hh - rad)).max(0.0);
+            let cov = (rad - dx.hypot(dy) + 0.5).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            unsafe {
+                let c = if cov >= 1.0 { rgb } else { theme::mix(theme::bgr(GetPixel(dc, x, y).0), rgb, cov) };
+                let _ = SetPixelV(dc, x, y, cr(c));
+            }
+        }
+    }
+}
+
+/// A concave corner: the part of `r` outside the circle of radius `rad` around (cx, cy), smooth at the arc.
+/// It joins the selected round tab to the address row, like Chrome's.
+fn foot(dc: HDC, r: RECT, cx: i32, cy: i32, rad: i32, rgb: u32) {
+    for y in r.top..r.bottom {
+        for x in r.left..r.right {
+            let d = (x as f32 + 0.5 - cx as f32).hypot(y as f32 + 0.5 - cy as f32);
+            let cov = (d - rad as f32 + 0.5).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                unsafe {
+                    let c = if cov >= 1.0 { rgb } else { theme::mix(theme::bgr(GetPixel(dc, x, y).0), rgb, cov) };
+                    let _ = SetPixelV(dc, x, y, cr(c));
+                }
+            }
+        }
+    }
+}
+
+/// A smooth circle of diameter `d` centred on (cx, cy).
+fn disc(dc: HDC, cx: i32, cy: i32, d: i32, rgb: u32) {
+    soft_round(dc, RECT { left: cx - d / 2, top: cy - d / 2, right: cx - d / 2 + d, bottom: cy - d / 2 + d }, d, rgb);
+}
+
+fn paint_card(dc: HDC, rc: RECT) {
+    let t = theme();
+    let (p, g) = CARD_OF.get();
+    let Some(Some((color, folded))) = app(|a| a.panes.get(p)?.groups.iter().find(|x| x.id == g).map(|x| (x.color, x.folded))) else { return };
+    let (name, dots, rows, sep, w, _) = card_layout();
+    let hover = CARD_HOVER.get();
+    fill(dc, rc, t.bg);
+    frame(dc, rc, t.border(), 1);
+    round(dc, RECT { left: name.left - s(1), top: name.top - s(1), right: name.right + s(1), bottom: name.bottom + s(1) }, t.accent);
+    round(dc, RECT { left: name.left + s(1), top: name.top + s(1), right: name.right - s(1), bottom: name.bottom - s(1) }, t.input);
+    for (i, r) in dots.iter().enumerate() {
+        let c = groups::COLORS[i];
+        let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        if c == color {
+            disc(dc, cx, cy, s(20), c);
+            disc(dc, cx, cy, s(16), t.bg);
+            disc(dc, cx, cy, s(12), c);
+        } else {
+            disc(dc, cx, cy, if hover == Some(i) { s(18) } else { s(16) }, c);
+        }
+    }
+    let line = |y| fill(dc, RECT { left: 0, top: y, right: w, bottom: y + 1 }, t.border());
+    line(sep);
+    for (&(id, ch), (_, r)) in CARD_ACTS.iter().zip(&rows) {
+        if id == 3 {
+            line(r.top - s(5));
+        }
+        if hover == Some(100 + id) {
+            fill(dc, RECT { left: s(1), right: w - s(1), ..*r }, theme::mix(t.bg, t.fg, 0.08));
+        }
+        let (label, ch) = match id {
+            1 => (tr(T::GroupNewTab), ch),
+            2 if folded => (tr(T::GroupUnfold), '\u{E70D}'),
+            2 => (tr(T::GroupFold), ch),
+            3 => (tr(T::GroupUngroup), ch),
+            _ => (tr(T::GroupClose), ch),
+        };
+        let (label, keys) = label.split_once('\t').unwrap_or((label, ""));
+        glyph(dc, RECT { left: s(12), right: s(32), ..*r }, ch, t.fg, ICON_MD.get());
+        text(dc, RECT { left: s(42), right: w - s(12), ..*r }, label, t.fg, FONT.get(), DT_LEFT);
+        text(dc, RECT { left: s(42), right: w - s(14), ..*r }, keys, t.dim(), FONT.get(), DT_RIGHT);
+    }
+}
+
+fn card_click(i: usize) {
+    let (p, g) = CARD_OF.get();
+    if let Some(&c) = groups::COLORS.get(i) {
+        if let Some(Some(host)) = app(|a| a.panes[p].group(g).map(|x| x.color = c).map(|_| a.panes[p].host)) {
+            invalidate(host);
+        }
+        return invalidate(CARD.get());
+    }
+    close_card();
+    match i - 100 {
+        1 => {
+            if let Some((path, end)) = app(|a| (a.panes[p].tabs[a.panes[p].cur].path(), a.panes[p].span(g).end)) {
+                insert_tab(p, end, &path, None, Some(g));
+            }
+        }
+        2 => {
+            if let Some(f) = app(|a| a.panes[p].folded(g)) {
+                fold(p, g, !f);
+            }
+        }
+        3 => ungroup(p, g),
+        _ => close_group(p, g),
+    }
+}
+
+extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                buffered(hwnd, paint_card);
+                return LRESULT(0);
+            }
+            WM_CTLCOLOREDIT => {
+                let t = theme();
+                return ctl_color(wp, t.fg, t.input, BRUSHES.get().0);
+            }
+            // the name changes as it is typed; an empty name leaves only the colour
+            WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE => {
+                let name = session::clean_name(&get_text(HWND(lp.0 as _)));
+                let (p, g) = CARD_OF.get();
+                if let Some(Some(host)) = app(|a| a.panes[p].group(g).map(|x| x.name = name).map(|_| a.panes[p].host)) {
+                    invalidate(host);
+                }
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_xy(lp);
+                let h = card_hit(x, y);
+                if CARD_HOVER.replace(h) != h {
+                    invalidate(hwnd);
+                }
+                track_leave(hwnd);
+            }
+            WM_MOUSELEAVE => {
+                CARD_HOVER.set(None);
+                invalidate(hwnd);
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                if let Some(i) = card_hit(x, y) {
+                    card_click(i);
+                }
+            }
+            // a click anywhere else closes it
+            WM_ACTIVATE if wp.0 & 0xffff == WA_INACTIVE as usize => {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            WM_DESTROY => CARD.set(HWND::default()),
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+        LRESULT(0)
     }
 }
 
@@ -3199,21 +3987,22 @@ fn selected_result() -> Option<everything::Item> {
 }
 
 /// Opens a search result in pane `p`: a folder opens itself, a file opens its folder with the file selected.
+/// Opens the result's folder in a new tab of pane `p`, so the tab already open there stays.
 fn open_result(p: usize, it: &everything::Item) {
-    let Some(eb) = app(|a| a.panes[p].tabs[a.panes[p].cur].eb.clone()) else { return };
     let full = it.full();
     let target = if it.folder { full.clone() } else { it.path.clone() };
-    if browse(&eb, &target).is_err() {
+    // create_tab falls back to C:\ on a bad path; warn instead of opening that.
+    if !std::path::Path::new(&target).is_dir() {
         unsafe {
             MessageBeep(MB_ICONWARNING).ok();
         }
         return;
     }
-    set_active(p);
+    set_active(p); // before new_tab: switch_tab sets `active` itself and would skip the repaint
+    new_tab(p, Some(target.clone()));
     if !it.folder {
         app(|a| a.pending_select = Some((p, target, full, 0)));
     }
-    focus_view(&eb);
 }
 
 /// Selects the searched file once its folder has finished loading. The view may still be
@@ -3302,6 +4091,7 @@ fn snapshot() -> Option<Session> {
             filter: FILTER.with_borrow(|f| (f.folder, f.on.clone(), CUSTOM.with_borrow(Vec::clone))),
             intro: INTRO_SEEN.get(),
             motion: MOTION.get(),
+            round: ROUND_TABS.get(),
             tray: tray::ON_CLOSE.get(),
             tray_told: tray::TOLD.get(),
             opts: FILTER.with_borrow(|f| [f.opts.case, f.opts.word, f.opts.regex, f.opts.here]),
@@ -3311,7 +4101,8 @@ fn snapshot() -> Option<Session> {
                 .iter()
                 .map(|p| PaneS {
                     cur: p.cur,
-                    tabs: p.tabs.iter().map(|t| TabS { path: t.path(), name: t.name.clone() }).collect(),
+                    tabs: p.tabs.iter().map(|t| TabS { path: t.path(), name: t.name.clone(), group: t.group }).collect(),
+                    groups: p.groups.clone(),
                 })
                 .collect(),
         }
@@ -3406,7 +4197,7 @@ fn apply_lang(l: i18n::Lang) {
     };
     retip(tip, main, &ALL_CMDS);
     for h in hosts {
-        retip(tip, h, &[PANE_LEFT, PANE_RIGHT].concat());
+        retip(tip, h, &PANE_BTNS);
         invalidate(h);
     }
     set_cue(query, FILTER.with_borrow(|f| f.opts.here));
@@ -3892,6 +4683,8 @@ enum SetHit {
     Page(usize),
     Theme(usize),
     Motion,
+    /// tab corners: round or not
+    Corner(bool),
     TrayClose,
     AutoStart,
     Net,
@@ -4054,7 +4847,7 @@ fn open_settings() {
         }
         let Some(main) = app(|a| a.main) else { return };
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let mut r = RECT { left: 0, top: 0, right: s(700), bottom: s(470) };
+        let mut r = RECT { left: 0, top: 0, right: s(700), bottom: s(540) };
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE::default(), DPI.get() as u32);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let mut m = RECT::default();
@@ -4141,6 +4934,23 @@ fn paint_settings(dc: HDC, rc: RECT) {
         round(dc, r, theme::mix(t.bg, t.accent, 0.14));
     }
     if page == 0 {
+        // "Tab corners  [Square][Round]" at the right of the title row
+        let mut x = x1;
+        for (round_it, label) in [(true, T::CornerRound), (false, T::CornerSquare)] {
+            let w = text_width(dc, tr(label)) + s(24);
+            let r = RECT { left: x - w, top: s(17), right: x, bottom: s(45) };
+            x = r.left - s(4);
+            let on = round_ui() == round_it;
+            if on || hover == Some(SetHit::Corner(round_it)) {
+                round(dc, r, theme::mix(t.bg, if on { t.accent } else { t.fg }, if on { 0.2 } else { 0.07 }));
+            }
+            text(dc, r, tr(label), if on { t.fg } else { t.dim() }, font, DT_CENTER);
+            // neo-brutalism is square only
+            if !t.brutal() {
+                hits.push((SetHit::Corner(round_it), r));
+            }
+        }
+        text(dc, RECT { left: x0, top: s(17), right: x - s(8), bottom: s(45) }, tr(T::TabCorner), t.dim(), font, DT_RIGHT);
         for (i, th) in theme::THEMES.iter().enumerate() {
             let r = line(s(62) + i as i32 * s(33), s(30));
             let cur = i == THEME.get();
@@ -4413,7 +5223,7 @@ fn keys_changed() {
     let Some((main, tip, hosts)) = app(|a| (a.main, a.tip, a.panes.iter().map(|p| p.host).collect::<Vec<_>>())) else { return };
     retip(tip, main, &ALL_CMDS);
     for h in hosts {
-        retip(tip, h, &[PANE_LEFT, PANE_RIGHT].concat());
+        retip(tip, h, &PANE_BTNS);
     }
     tray::icon(main, NIM_MODIFY);
 }
@@ -4483,6 +5293,13 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         apply_lang(i18n::LANGS[i].0)
                     }
                     Some(SetHit::Motion) => MOTION.set(!MOTION.get()),
+                    Some(SetHit::Corner(on)) => {
+                        ROUND_TABS.set(on);
+                        relayout();
+                        if let Some(main) = app(|a| a.main) {
+                            let _ = RedrawWindow(Some(main), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+                        }
+                    }
                     Some(SetHit::TrayClose) => tray::ON_CLOSE.set(!tray::ON_CLOSE.get()),
                     Some(SetHit::AutoStart) => tray::set_autostart(!tray::autostart()),
                     Some(SetHit::Net) => {
@@ -4946,6 +5763,13 @@ fn handle_key(msg: &MSG) -> bool {
     let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
     let pressed = vk.0 as u32 | if ctrl { keys::CTRL } else { 0 } | if shift { keys::SHIFT } else { 0 } | if alt { keys::ALT } else { 0 };
     let focus = unsafe { GetFocus() };
+    if (vk == VK_RETURN || vk == VK_ESCAPE) && unsafe { GetParent(msg.hwnd) }.is_ok_and(|h| h == CARD.get()) {
+        close_card();
+        if let Some((_, eb)) = active_eb() {
+            focus_view(&eb);
+        }
+        return true;
+    }
     if take_key(msg.hwnd, vk, pressed) || spot::key(msg.hwnd, vk, ctrl, shift) {
         return true;
     }
@@ -5040,8 +5864,17 @@ fn run_act(act: keys::Act, n: usize, p: usize) {
             }
         }
         Act::NextTab | Act::PrevTab => {
-            if let Some((cur, len)) = app(|a| (a.panes[p].cur, a.panes[p].tabs.len())) {
-                switch_tab(p, if act == Act::PrevTab { (cur + len - 1) % len } else { (cur + 1) % len });
+            // tabs of folded groups are passed over
+            if let Some((cur, shown)) = app(|a| {
+                let pane = &a.panes[p];
+                (pane.cur, pane.tabs.iter().map(|t| !t.group.is_some_and(|g| pane.folded(g))).collect::<Vec<_>>())
+            }) {
+                let (len, step) = (shown.len(), if act == Act::PrevTab { shown.len() - 1 } else { 1 });
+                let mut t = (cur + step) % len;
+                while t != cur && !shown[t] {
+                    t = (t + step) % len;
+                }
+                switch_tab(p, t);
             }
         }
         Act::TabN => switch_tab(p, n - 1),
@@ -5378,6 +6211,19 @@ extern "system" fn pane_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 buffered(hwnd, |dc, rc| paint_pane(dc, rc, hwnd));
                 return LRESULT(0);
             }
+            WM_TIMER if wp.0 == TIMER_FOLD => {
+                let done = app(|a| {
+                    let done = a.fold_anim.is_none_or(|f| f.3.elapsed().as_secs_f32() * 1000.0 >= anim::MS);
+                    if done {
+                        a.fold_anim = None;
+                    }
+                    done
+                });
+                if done != Some(false) {
+                    let _ = KillTimer(Some(hwnd), TIMER_FOLD);
+                }
+                invalidate(hwnd);
+            }
             WM_CTLCOLOREDIT => {
                 let t = theme();
                 return ctl_color(wp, t.fg, t.input, BRUSHES.get().0);
@@ -5386,12 +6232,20 @@ extern "system" fn pane_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             WM_COMMAND if matches!((wp.0 >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) => invalidate(hwnd),
             WM_LBUTTONUP | WM_CAPTURECHANGED if app(|a| a.tab_drag.is_some()) == Some(true) => {
                 let (drag, drop, hosts) = app(|a| (a.tab_drag.take(), a.tab_drop.take(), a.panes.iter().map(|p| p.host).collect::<Vec<_>>())).unwrap_or_default();
-                if msg == WM_LBUTTONUP {
+                let up = msg == WM_LBUTTONUP;
+                if up {
                     let _ = ReleaseCapture();
                 }
                 match (drag, drop) {
-                    (Some((p, t, ..)), Some((q, at))) if msg == WM_LBUTTONUP => move_tab_to(p, t, q, at),
-                    (_, Some((q, _))) => invalidate(hosts[q]),
+                    (Some((p, Grab::Tab(t), ..)), Some(d)) if up => move_tab_to(p, t, d.q, d.at, d.join),
+                    (Some((p, Grab::Group(g), ..)), Some(d)) if up => move_group_to(p, g, d.q, d.at),
+                    // a click on a group's label folds or opens it
+                    (Some((p, Grab::Group(g), _, false)), None) if up => {
+                        if let Some(f) = app(|a| a.panes[p].folded(g)) {
+                            fold(p, g, !f);
+                        }
+                    }
+                    (_, Some(d)) => invalidate(hosts[d.q]),
                     _ => {}
                 }
                 return LRESULT(0);
@@ -5402,9 +6256,14 @@ extern "system" fn pane_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     match (msg, tab_hit(p, x, y)) {
                         (WM_LBUTTONDOWN, Some(TabHit::Tab(t))) => {
                             switch_tab(p, t);
-                            app(|a| a.tab_drag = Some((p, t, x, false)));
+                            app(|a| a.tab_drag = Some((p, Grab::Tab(t), x, false)));
                             SetCapture(hwnd);
                         }
+                        (WM_LBUTTONDOWN, Some(TabHit::Group(g))) => {
+                            app(|a| a.tab_drag = Some((p, Grab::Group(g), x, false)));
+                            SetCapture(hwnd);
+                        }
+                        (WM_RBUTTONUP, Some(TabHit::Group(g))) => open_card(p, g),
                         (WM_LBUTTONDOWN | WM_LBUTTONDBLCLK, Some(TabHit::Plus)) => new_tab(p, None),
                         (WM_LBUTTONDBLCLK, Some(TabHit::Tab(t))) => start_rename(p, t),
                         (WM_LBUTTONDBLCLK, Some(TabHit::Strip)) => new_tab(p, None),
@@ -5540,7 +6399,7 @@ extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 
 fn default_session() -> Session {
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
-    let pane = |p: &str| PaneS { cur: 0, tabs: vec![TabS { path: p.into(), name: None }] };
+    let pane = |p: &str| PaneS { cur: 0, tabs: vec![TabS { path: p.into(), name: None, group: None }], groups: vec![] };
     Session {
         window: None,
         n: 2,
@@ -5557,6 +6416,7 @@ fn default_session() -> Session {
         filter: (false, vec![], vec![]),
         intro: false,
         motion: true,
+        round: true,
         tray: true,
         tray_told: false,
         opts: [false; 4],
@@ -5573,7 +6433,7 @@ fn start_session() -> Session {
         s.n = args.len().max(2);
         s.cols.clear();
         for (i, a) in args.iter().enumerate() {
-            let pane = PaneS { cur: 0, tabs: vec![TabS { path: a.clone(), name: None }] };
+            let pane = PaneS { cur: 0, tabs: vec![TabS { path: a.clone(), name: None, group: None }], groups: vec![] };
             if i < s.panes.len() {
                 s.panes[i] = pane;
             } else {
@@ -5622,6 +6482,7 @@ fn main() -> Result<()> {
         register(w!("ExpliteIntro"), Some(intro_proc), WNDCLASS_STYLES(0));
         register(w!("ExpliteDim"), Some(dim_proc), WNDCLASS_STYLES(0));
         register(w!("ExpliteFilterPop"), Some(pop_proc), WNDCLASS_STYLES(0));
+        register(w!("ExpliteGroupCard"), Some(card_proc), CS_DROPSHADOW);
         register(w!("ExpliteFx"), Some(fx_proc), WNDCLASS_STYLES(0));
         register(w!("ExpliteSpot"), Some(spot::spot_proc), WNDCLASS_STYLES(0));
         register(w!("ExpliteSticky"), Some(sticky::sticky_proc), WNDCLASS_STYLES(0));
@@ -5633,6 +6494,7 @@ fn main() -> Result<()> {
         EV_NET.set(ses.net);
         NET_DIRS.set(ses.net_dirs);
         MOTION.set(ses.motion);
+        ROUND_TABS.set(ses.round);
         tray::ON_CLOSE.set(ses.tray);
         tray::TOLD.set(ses.tray_told);
         KEYS.set(keys::load(&ses.keys));
@@ -5665,7 +6527,7 @@ fn main() -> Result<()> {
         let search = create_search(main);
         let mut panes = Vec::new();
         for p in &ses.panes {
-            panes.push(create_pane(main, tip, &p.tabs, p.cur)?);
+            panes.push(create_pane(main, tip, &p.tabs, p.cur, &p.groups)?);
         }
 
         APP.set(Some(App {
@@ -5697,6 +6559,7 @@ fn main() -> Result<()> {
             rename: None,
             tab_drag: None,
             tab_drop: None,
+            fold_anim: None,
             pending_select: None,
             closed: vec![],
             ev_started: false,
