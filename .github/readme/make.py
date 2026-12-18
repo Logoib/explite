@@ -27,12 +27,12 @@ ENGLISH = {
     "파일 검색": "File search", "폴더": "Folders", "파일 위치 폴더 열기…": "Open file location…", "Enter 열기  ·  Ctrl+Enter 파일 위치  ·  Esc 닫기": "Enter open  ·  Ctrl+Enter file location  ·  Esc close",
     "화면 나누기": "Split view", "1~4칸으로 나눠 폴더를 나란히 봅니다.": "See up to four folders side by side.", "칸마다 탭": "Tabs in every pane", "칸마다 탭을 여러 개 엽니다.": "Each pane has its own tabs.",
     "Ctrl+T 새 탭 · Ctrl+W 닫기": "Ctrl+T opens · Ctrl+W closes", "폴더 트리": "Folder tree", "아래로 스크롤해도 상위 폴더가": "Parent folders stay pinned at", "맨 위에 고정됩니다. Ctrl+B": "the top as you scroll. Ctrl+B",
-    "검색어를 조합하고 형식으로 거릅니다.": "Combine words, filter by type.", "어디서나 검색": "Search from anywhere", "다른 프로그램을 쓰다가도 바로 찾습니다.": "Find a file from any program.",
+    "검색어를 조합하고 형식으로 거릅니다.": "Combine words, filter by type.", "Spotlight 검색": "Spotlight search", "다른 프로그램을 쓰다가도 바로 찾습니다.": "Find a file from any program.",
     "아래로 스크롤하면": "Scroll down and", "위쪽 폴더가 가려지지만": "the top rows go away,", "상위 폴더는 맨 위에": "but parent folders", "차례로 쌓여 고정됩니다": "stack up at the top", "다른 폴더로 넘어가면": "Move on to another",
     "고정된 줄도 바뀝니다": "folder and they follow", "고정된 줄을 누르면": "Click a pinned row", "그 폴더로 이동합니다": "to go to that folder",
     "띄어쓰기  =  둘 다 들어간 이름": "space  =  both words", "|  =  하나라도 들어간 이름": "|  =  either word", "!  =  뒤에 쓴 말은 제외": "!  =  without the next word", '" "  =  붙은 문구 그대로': '" "  =  the exact phrase',
     "다른 프로그램": "Another program",
-    "explite 둘러보기: 화면 나누기, 칸마다 탭, 폴더 트리, 파일 검색, 어디서나 검색": "explite tour: split view, tabs in every pane, folder tree, file search, search from anywhere",
+    "explite 둘러보기: 화면 나누기, 칸마다 탭, 폴더 트리, 파일 검색, Spotlight 검색": "explite tour: split view, tabs in every pane, folder tree, file search, Spotlight search",
     "폴더 트리를 스크롤하면 가려진 상위 폴더가 맨 위에 쌓여 고정됩니다": "The folder tree keeps hidden parent folders pinned at the top while it scrolls",
     "검색어 조합: 띄어쓰기는 모두 포함, |는 또는, !는 제외, 따옴표는 붙은 문구": "Search words: a space means both, | either, ! without, quotes an exact phrase",
     "다른 프로그램을 쓰다가 Ctrl+Alt+Space를 누르면 검색창이 뜹니다": "Ctrl+Alt+Space opens the search box over any program",
@@ -177,16 +177,16 @@ TREE = [(0, "내 PC"), (1, "데이터 (D:)"), (2, "프로젝트"), (3, "2025"), 
         (5, "회의록"), (5, "사진"), (4, "탱크 점검"), (5, "일정"), (5, "점검표"), (2, "자료실"), (3, "표준"), (3, "양식"), (3, "교육"), (3, "사진"), (3, "보관")]
 
 
-def tree(p, x, y, w, rows, h, stops, size=15, pinned_bg="#FFFFFF"):
-    """The folder tree, scrolled to row f at each (seconds, f), with the hidden parents pinned."""
+def tree(p, x, y, w, rows, h, stops, size=15, pinned_bg="#FFFFFF", every=0.2):
+    """The folder tree, scrolled to row f at each (seconds, f), a row every `every` seconds, with the hidden parents pinned."""
     depths, cell = [d for d, _ in TREE], lambda i, yy: entry(x + 10 + TREE[i][0] * 18, yy + h * 0.68, TREE[i][1], size)
     now, keys, pins = 0, [(0, (0, 0))], [(0, 0)]
     for t, f in stops:
         step = 1 if f > now else -1
         for i in range(abs(f - now)):
-            keys += [(t, (0, -now * h)), (t + 0.16, (0, -(now + step) * h))]
-            now, t = now + step, t + 0.2
-            pins.append((t - 0.12, now))
+            keys += [(t, (0, -now * h)), (t + 0.8 * every, (0, -(now + step) * h))]
+            now, t = now + step, t + every
+            pins.append((t - 0.6 * every, now))
     keys = [k for i, k in enumerate(keys) if i == 0 or k[0] > keys[i - 1][0]]
     body = p.clip(p.el("g", "".join(cell(i, y + i * h) for i in range(len(TREE))), {"transform": keys}), x, y, w, rows * h)
     # which row each pinned slot shows, and when
@@ -260,20 +260,20 @@ def typed(p, x, y, s, t0, t1, size, every=0.11):
 
 
 def tour(still=None):
-    W, H, STEP = 1200, 700, 4.6
+    W, H, STEP = 1200, 700, 2.0  # every step the same length, its motion right after the light moves
     n = 5
-    p = Pic(W, H, STEP * n, "explite 둘러보기: 화면 나누기, 칸마다 탭, 폴더 트리, 파일 검색, 어디서나 검색", still)
+    p = Pic(W, H, STEP * n, "explite 둘러보기: 화면 나누기, 칸마다 탭, 폴더 트리, 파일 검색, Spotlight 검색", still)
     at = lambda i, d=0.0: STEP * i + d
     frame = [window(W, H), rect(0, 52, 262, H, SIDE)]
     # the lit layout button follows the panes
-    for k, spans in ((0, [(0, at(0, 1.2)), (at(4, 4.2), p.dur)]), (1, [(at(0, 1.2), at(0, 2.7))]), (3, [(at(0, 2.7), at(4, 4.2))])):
+    for k, spans in ((0, [(0, at(0, 0.45)), (at(4, 1.55), p.dur)]), (1, [(at(0, 0.45), at(0, 1.05))]), (3, [(at(0, 1.05), at(4, 1.55))])):
         frame.append(p.shown(rect(58 + 36 * k, 10, 34, 32, "#CFE2F5", 6) + layout_icon(66 + 36 * k, 19, k + 1, ACCENT), spans, step=True))
-    frame.append(tree(p, 8, 62, 246, 21, 30, [(at(2, 0.9), 6), (at(2, 3.0), 9), (at(4, 1.0), 0)], 14.5, SIDE))
+    frame.append(tree(p, 8, 62, 246, 21, 30, [(at(2, 0.35), 9), (at(4, 0.1), 0)], 14.5, SIDE, 0.12))
     # panes: 1, then 2, then 4
     X, Y, PW, PH, g = 268, 58, 618, 632, 6
     hw, hh = (PW - g) / 2, (PH - g) / 2
-    a, b, z = at(0, 1.2), at(0, 2.7), at(4, 4.1)
-    v = lambda one, two, four: [(0, one), (a, one), (a + .5, two), (b, two), (b + .5, four), (z, four), (z + .45, one)]
+    a, b, z = at(0, 0.45), at(0, 1.05), at(4, 1.45)
+    v = lambda one, two, four: [(0, one), (a, one), (a + .4, two), (b, two), (b + .4, four), (z, four), (z + .4, one)]
     panes = [
         (["도면", "계산서"], "D:\\프로젝트\\2026\\배관 설계\\도면", ["배치도", "상세도", "배관_평면도.dwg", "배관_단면도.dwg", "도면 목록.xlsx", "개정 이력.docx"],
          [X] * 3, [Y] * 3, (PW, hw, hw), (PH, PH, hh)),
@@ -288,18 +288,18 @@ def tour(still=None):
         frame.append(p.el("g", p.clip(pane(tabs, path, items), 0, 0, 0, 0, PANE_R, anims=size) + edge, {"transform": v(*zip(xs, ys))}))
     # search panel
     sx = 892
-    s0, s1 = at(3, 0.8), at(4, 4.1)
+    s0, s1 = at(3, 0.3), at(4, 1.5)
     frame += [rect(sx, 58, 300, 34, "#FFFFFF", 0, LINE), p.shown(text(sx + 12, 80, "파일 검색", 14, DIM), [(0, s0), (s1, p.dur)], step=True),
-              typed(p, sx + 12, 80, "배관 !초안", s0, s1, 14.5), text(sx + 222, 80, "Aa", 13, DIM), text(sx + 246, 80, "ab", 13, DIM), text(sx + 270, 80, ".*", 13, DIM)]
+              typed(p, sx + 12, 80, "배관 !초안", s0, s1, 14.5, 0.08), text(sx + 222, 80, "Aa", 13, DIM), text(sx + 246, 80, "ab", 13, DIM), text(sx + 270, 80, ".*", 13, DIM)]
     for i, c in enumerate(("폴더", "pdf", "docx", "xlsx", "dwg")):
         cx = sx + 2 + i * 59
         chip = lambda f, s, t: rect(cx, 102, 54, 26, f, 13, s) + text(cx + 27, 119.5, c, 13, t, 400, "middle")
         frame.append(chip("#FFFFFF", LINE, DIM))
         if c == "dwg":
-            frame.append(p.shown(chip(ACCENT, ACCENT, "#FFFFFF"), [(at(3, 2.8), s1)], step=True))
+            frame.append(p.shown(chip(ACCENT, ACCENT, "#FFFFFF"), [(at(3, 1.3), s1)], step=True))
     hits = ["배관_해석_보고서.docx", "배관_평면도.dwg", "배관_단면도.dwg", "배관 자재표.xlsx", "배관_점검표.pdf"]
     row = lambda names: "".join(entry(sx + 10, 160 + 29 * i, f, 14.5) for i, f in enumerate(names))
-    frame += [p.shown(row(hits), [(at(3, 2.0), at(3, 2.8))], step=True), p.shown(row([f for f in hits if f.endswith("dwg")]), [(at(3, 2.8), s1)], step=True),
+    frame += [p.shown(row(hits), [(at(3, 0.85), at(3, 1.3))], step=True), p.shown(row([f for f in hits if f.endswith("dwg")]), [(at(3, 1.3), s1)], step=True),
               rect(sx, 650, 300, 40, ACCENT), text(sx + 150, 675, "파일 위치 폴더 열기…", 14, "#FFFFFF", 400, "middle")]
     # the spotlight
     spots = [(X - 5, 53, PW + 8, 642), (X, Y, 250, 38), (4, 56, 254, 640), (sx - 5, 53, 306, 250), (300, 150, 600, 330)]
@@ -307,8 +307,8 @@ def tour(still=None):
     for j, attr in enumerate(("x", "y", "width", "height")):
         keys = []
         for i, sp in enumerate(spots):
-            keys += [(at(i) + (0.55 if i else 0), sp[j]), (at(i + 1), sp[j])]
-        keys[-1] = (p.dur - 0.5, spots[-1][j])
+            keys += [(at(i) + (0.35 if i else 0), sp[j]), (at(i + 1), sp[j])]
+        keys[-1] = (p.dur - 0.35, spots[-1][j])
         hole[attr] = keys + [(p.dur, spots[0][j])]
     p.add(p.clip("".join(frame), 0, 0, W, H, 14), rect(.5, .5, W - 1, H - 1, "none", 14, "#C4C4C4"))
     p.add(f'<mask id="m">{rect(0, 0, W, H, "#fff")}{p.el("rect", "", hole, rx=8, fill="#000")}</mask>')
@@ -319,18 +319,18 @@ def tour(still=None):
     for i, (f, d) in enumerate((("견적서_A사.pdf", "D:\\프로젝트\\2026\\펌프 교체\\견적"), ("견적서_B사.pdf", "D:\\프로젝트\\2026\\펌프 교체\\견적"), ("견적 비교표.xlsx", "D:\\프로젝트\\2025"), ("견적 요청 양식.docx", "D:\\자료실\\양식"))):
         box.append(entry(bx + 24, by + 101 + 48 * i, f, 15.5) + text(bx + 236, by + 101 + 48 * i, d, 13, DIM))
     box += [rect(bx, by + 288, bw, 1, LINE), text(bx + 22, by + 314, "Enter 열기  ·  Ctrl+Enter 파일 위치  ·  Esc 닫기", 13, DIM)]
-    box = "".join(box) + typed(p, bx + 50, by + 38, "견적", at(4, 0.9), p.dur, 19, 0.2)
-    p.add(p.shown(box, [(at(4, 0.5), at(4, 4.0))], 0.3))
+    box = "".join(box) + typed(p, bx + 50, by + 38, "견적", at(4, 0.5), p.dur, 19, 0.15)
+    p.add(p.shown(box, [(at(4, 0.3), at(4, 1.7))], 0.2))
     # callouts
     notes = [("화면 나누기", ["1~4칸으로 나눠 폴더를 나란히 봅니다.", "Alt+1 ~ Alt+4"], 890, 230), ("칸마다 탭", ["칸마다 탭을 여러 개 엽니다.", "Ctrl+T 새 탭 · Ctrl+W 닫기"], 290, 118),
              ("폴더 트리", ["아래로 스크롤해도 상위 폴더가", "맨 위에 고정됩니다. Ctrl+B"], 282, 150), ("파일 검색", ["검색어를 조합하고 형식으로 거릅니다.", "Ctrl+Shift+F"], 570, 110),
-             ("어디서나 검색", ["다른 프로그램을 쓰다가도 바로 찾습니다.", "Ctrl+Alt+Space"], 430, 502)]
+             ("Spotlight 검색", ["다른 프로그램을 쓰다가도 바로 찾습니다.", "Ctrl+Alt+Space"], 430, 502)]
     for i, (t, lines, x, y) in enumerate(notes):
         w, h = 306, 168
         c = [rect(x, y + 4, w, h, "#000000", 10, opacity=.18), rect(x, y, w, h, "#FFFFFF", 10), rect(x + 20, y + 18, 50, 25, "#DCE9F6", 5), text(x + 45, y + 35.5, f"{i + 1} / {n}", 13.5, ACCENT, 600, "middle"),
              text(x + 20, y + 76, t, 20, "#1F1F1F", 700), text(x + 20, y + 103, lines[0], 15, "#4A4A4A"), text(x + 20, y + 125, lines[1], 15, "#4A4A4A")]
         c += [f'<circle cx="{x + w / 2 + (j - 2) * 13:g}" cy="{y + 148}" r="{3.8 if j == i else 2.8}" fill="{ACCENT if j == i else "#CCCCCC"}"/>' for j in range(n)]
-        p.add(p.shown("".join(c), [(at(i, 0.55) if i else 0.0, at(i + 1, -0.8 if i == n - 1 else -0.3))], 0.25, rise=10 if i else 0))
+        p.add(p.shown("".join(c), [(at(i, 0.3) if i else 0.0, at(i + 1, -0.35 if i == n - 1 else -0.1))], 0.2, rise=10 if i else 0))
     return p.svg()
 
 
@@ -390,15 +390,17 @@ def anywhere_card(still=None):
 
 
 def theme_card(still=None):
-    each = 1.5
+    each, fade = 0.8, 0.25
     p = card(each * len(THEMES), f"색상 테마 {len(THEMES)}가지", still)
-    per = lambda f: [k for n, (name, c) in enumerate(THEMES) for k in ((n * each, f(name, c)), ((n + 1) * each - 0.35, f(name, c)))] + [(p.dur, f(*THEMES[0]))]
+    per = lambda f: [k for n, (name, c) in enumerate(THEMES) for k in ((n * each, f(name, c)), ((n + 1) * each - fade, f(name, c)))] + [(p.dur, f(*THEMES[0]))]
     col = lambda i: per(lambda _, c: c[i])
     # round tabs and pane corners, except under Neo-Brutalism, which keeps them square (round_ui in src/main.rs)
     shape = lambda round_, square=0: per(lambda name, _: square if name == "Neo-Brutalism" else round_)
     box = lambda x, y, w, h, i, r=0: p.el("rect", "", {"fill": col(i)}, x=x, y=y, width=w, height=h, rx=r)
     o = [box(20, 20, 600, 312, 0), box(20, 62, 150, 270, 1)]
-    for px in (178, 400):
+    for px, sh in ((178, 7), (400, 3)):
+        # Neo-Brutalism boxes each pane in black and casts a hard shadow, longer from the active one (paint_main in src/main.rs)
+        o.append(p.el("rect", "", {"opacity": shape(0, 1)}, x=px - 2 + sh, y=60 + sh, width=216, height=266, fill="#000000"))
         q = [box(px, 62, 212, 262, 2), box(px, 62, 212, 30, 4)]
         # the open tab: round on top, standing below the strip's top, with curved feet; or a plain square
         q.append(p.el("rect", "", {"fill": col(2), "rx": shape(6), "y": shape(66, 62)}, x=px + 6, width=74, height=60))
@@ -407,6 +409,7 @@ def theme_card(still=None):
         q.append(box(px + 10, 100, 192, 22, 6))
         q += [folder(px + 14, 136 + 30 * i) + p.el("rect", "", {"fill": col(3)}, x=px + 42, y=140 + 30 * i, width=w, height=8, rx=4, opacity=.75) for i, w in enumerate((92, 120, 70, 104, 84))]
         o.append(p.clip("".join(q), px, 62, 212, 262, 0, anims={"rx": shape(6)}))
+        o.append(p.el("rect", "", {"opacity": shape(0, 1)}, x=px - 1, y=61, width=214, height=264, fill="none", stroke="#000000", stroke_width=2))
     o += [box(34, 32, 22, 18, 5, 4)]
     o += [p.el("rect", "", {"fill": col(3)}, x=66 + 30 * i, y=33, width=20, height=16, rx=3, opacity=.45) for i in range(4)]
     o += [folder(34 + 14 * (i % 3), 78 + 30 * i, .9) + p.el("rect", "", {"fill": col(3)}, x=58 + 14 * (i % 3), y=82 + 30 * i, width=62, height=8, rx=4, opacity=.6) for i in range(8)]
@@ -513,7 +516,7 @@ def logo():
 
 if __name__ == "__main__":
     for KOREAN, lang in ((False, ""), (True, "-ko")):
-        for name, f, t in (("tour", tour, 3.6), ("tree", tree_card, 5), ("search", search_card, 2.5), ("anywhere", anywhere_card, 5), ("themes", theme_card, 1), ("groups", groups_card, 9.0)):
+        for name, f, t in (("tour", tour, 1.6), ("tree", tree_card, 5), ("search", search_card, 2.5), ("anywhere", anywhere_card, 5), ("themes", theme_card, 0.3), ("groups", groups_card, 9.0)):
             (HERE / f"{name}{lang}.svg").write_text(f(), "utf-8")
             (HERE / f"{name}{lang}-still.svg").write_text(f(t), "utf-8")
     (HERE / "logo.svg").write_text(logo(), "utf-8")
