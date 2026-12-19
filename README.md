@@ -31,10 +31,13 @@ A short tour opens on the first run, and the `?` button at the top right brings 
 <tr>
 <td width="50%" valign="top">
 <picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/groups-still.svg"><img src=".github/readme/groups.svg" width="100%" alt="A tab becomes a group with a name and a color, more tabs join it, and a click on its label folds it down to a tab count"></picture>
-</td>
-<td width="50%" valign="middle">
-<b>Tab groups, as in Chrome</b><br>
+<br><b>Tab groups, as in Chrome</b><br>
 Right-click a tab to start a group, then name it and pick one of nine colors. Click the group's label to fold it down to a count of its tabs, and click it again to open it.
+</td>
+<td width="50%" valign="top">
+<picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/search-still.svg"><img src=".github/readme/search.svg" width="100%" alt="Four searches typed in turn, each leaving only the files that match"></picture>
+<br><b>Find any file by name</b><br>
+<a href="https://www.voidtools.com">Everything</a> is built in and searches the whole PC quickly. Narrow results by type, such as pdf or docx, or by date modified: today, the last 7 days, or a range of days on a calendar.
 </td>
 </tr>
 <tr>
@@ -44,22 +47,18 @@ Right-click a tab to start a group, then name it and pick one of nine colors. Cl
 Scroll as far as you like: the parent folders stay at the top. Click one to go there.
 </td>
 <td valign="top">
-<picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/search-still.svg"><img src=".github/readme/search.svg" width="100%" alt="Four searches typed in turn, each leaving only the files that match"></picture>
-<br><b>Find any file by name</b><br>
-<a href="https://www.voidtools.com">Everything</a> is built in and searches the whole PC quickly. Narrow results by type, such as pdf or docx, or by date modified: today, the last 7 days, or a range of days on a calendar.
-</td>
-</tr>
-<tr>
-<td valign="top">
 <picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/anywhere-still.svg"><img src=".github/readme/anywhere.svg" width="100%" alt="A search box opens over another program and finds a file"></picture>
 <br><b>Spotlight search, from any program</b><br>
 As with Spotlight on a Mac, press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> in any program and a search box opens over it.
 </td>
+</tr>
+<tr>
 <td valign="top">
-<picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/themes-still.svg"><img src=".github/readme/themes.svg" width="100%" alt="The window changes through 13 color themes"></picture>
-<br><b>13 color themes</b><br>
-Five light and eight dark, Neo-Brutalism among them. Switch in Settings, where tab corners can be round or square too.
+<picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/themes-still.svg"><img src=".github/readme/themes.svg" width="100%" alt="The window changes through its color themes"></picture>
+<br><b>Color themes</b><br>
+Pick from light and dark themes in Settings. Tab corners can be round or square too.
 </td>
+<td></td>
 </tr>
 </table>
 

@@ -31,10 +31,13 @@
 <tr>
 <td width="50%" valign="top">
 <picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/groups-ko-still.svg"><img src=".github/readme/groups-ko.svg" width="100%" alt="탭으로 그룹을 만들어 이름과 색을 정하고, 탭을 더 넣은 뒤 라벨을 누르면 탭 개수만 남기고 접힌다"></picture>
-</td>
-<td width="50%" valign="middle">
-<b>크롬처럼 묶는 탭 그룹</b><br>
+<br><b>크롬처럼 묶는 탭 그룹</b><br>
 탭을 오른쪽 클릭해 그룹을 만들고 이름을 붙인 뒤 9가지 색 중 하나를 고릅니다. 그룹 라벨을 누르면 접혀서 탭 개수만 남고, 다시 누르면 펼쳐집니다.
+</td>
+<td width="50%" valign="top">
+<picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/search-ko-still.svg"><img src=".github/readme/search-ko.svg" width="100%" alt="검색어 네 가지를 차례로 입력하면 맞는 파일만 남는다"></picture>
+<br><b>이름만 알면 바로 찾는 검색</b><br>
+<a href="https://www.voidtools.com">Everything</a>이 들어 있어 PC 전체를 빠르게 찾습니다. pdf, docx 같은 형식이나 수정한 날짜로도 거릅니다. 날짜는 오늘, 최근 7일처럼 고르거나 달력에서 기간을 정합니다.
 </td>
 </tr>
 <tr>
@@ -44,22 +47,18 @@
 한참 내려가도 상위 폴더가 맨 위에 남습니다. 고정된 줄을 누르면 그 폴더로 이동합니다.
 </td>
 <td valign="top">
-<picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/search-ko-still.svg"><img src=".github/readme/search-ko.svg" width="100%" alt="검색어 네 가지를 차례로 입력하면 맞는 파일만 남는다"></picture>
-<br><b>이름만 알면 바로 찾는 검색</b><br>
-<a href="https://www.voidtools.com">Everything</a>이 들어 있어 PC 전체를 빠르게 찾습니다. pdf, docx 같은 형식이나 수정한 날짜로도 거릅니다. 날짜는 오늘, 최근 7일처럼 고르거나 달력에서 기간을 정합니다.
-</td>
-</tr>
-<tr>
-<td valign="top">
 <picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/anywhere-ko-still.svg"><img src=".github/readme/anywhere-ko.svg" width="100%" alt="다른 프로그램 위에 검색창이 떠서 파일을 찾는다"></picture>
 <br><b>Spotlight 검색</b><br>
 Mac의 Spotlight처럼, 다른 프로그램을 쓰다가도 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd>를 누르면 그 위에 검색창이 뜹니다.
 </td>
+</tr>
+<tr>
 <td valign="top">
-<picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/themes-ko-still.svg"><img src=".github/readme/themes-ko.svg" width="100%" alt="창 색이 13가지 테마로 차례로 바뀐다"></picture>
-<br><b>색상 테마 13가지</b><br>
-밝은 테마 5가지와 어두운 테마 8가지가 있고, Neo-Brutalism도 그중 하나입니다. 설정에서 바로 바꾸고, 탭 모서리도 둥글게나 각지게 고를 수 있습니다.
+<picture><source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/themes-ko-still.svg"><img src=".github/readme/themes-ko.svg" width="100%" alt="창 색이 여러 테마로 차례로 바뀐다"></picture>
+<br><b>색상 테마</b><br>
+밝은 테마와 어두운 테마 여러 가지를 설정에서 골라 씁니다. 탭 모서리도 둥글게나 각지게 고를 수 있습니다.
 </td>
+<td></td>
 </tr>
 </table>
 
