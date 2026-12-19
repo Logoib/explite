@@ -414,8 +414,10 @@ def theme_card(still=None):
     o += [p.el("rect", "", {"fill": col(3)}, x=66 + 30 * i, y=33, width=20, height=16, rx=3, opacity=.45) for i in range(4)]
     o += [folder(34 + 14 * (i % 3), 78 + 30 * i, .9) + p.el("rect", "", {"fill": col(3)}, x=58 + 14 * (i % 3), y=82 + 30 * i, width=62, height=8, rx=4, opacity=.6) for i in range(8)]
     p.add(p.clip("".join(o), 20, 20, 600, 312, 8), rect(20, 20, 600, 312, "none", 8, "#B5B5B5"))
+    # each name changes halfway through the colors' change, not after it
     for i, (name, _) in enumerate(THEMES):
-        p.add(p.shown(text(320, 368, name, 19, "#1F1F1F", 700, "middle"), [(i * each, (i + 1) * each)], step=True))
+        spans = [(max(i * each - fade / 2, 0), (i + 1) * each - fade / 2)] + ([(p.dur - fade / 2, p.dur)] if i == 0 else [])
+        p.add(p.shown(text(320, 368, name, 19, "#1F1F1F", 700, "middle"), spans, step=True))
     return p.svg()
 
 
